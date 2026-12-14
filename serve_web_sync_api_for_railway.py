@@ -1,6 +1,7 @@
 import hmac
 import math
 import os
+import sqlite3
 import time
 from urllib.parse import urlparse
 
@@ -17,6 +18,7 @@ from calculate_grow_cycle_and_profit_estimates import (
 from manage_farm_timer_sqlite_database import (
     MAX_TABLES_PER_FARM,
     add_grow_table_to_farm,
+    create_weed_farm,
     delete_grow_table,
     find_farm_by_id,
     find_table_by_number,
@@ -159,6 +161,8 @@ def build_web_sync_aiohttp_app(
     database_file_path,
     on_farm_updated_callback=None,
     on_test_alarm_callback=None,
+    list_discord_targets_callback=None,
+    on_farm_created_callback=None,
 ):
     @web.middleware
     async def cors_and_auth_middleware(request, handler):
@@ -213,6 +217,169 @@ def build_web_sync_aiohttp_app(
                 }
             )
         return web.json_response({"farms": summaries})
+
+    async def handle_list_discord_targets(request):
+        if list_discord_targets_callback is None:
+            return web.json_response({"channels": [], "roles": []})
+        targets_payload = list_discord_targets_callback()
+        return web.json_response(targets_payload)
+
+    async def handle_create_farm_from_web(request):
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body."}, status=400)
+
+        cleaned_name = str(payload.get("farmName", "")).strip()
+        if not cleaned_name or len(cleaned_name) > 40:
+            return web.json_response({"error": "Farm name must be 1 to 40 characters."}, status=400)
+
+        try:
+            channel_id = int(payload.get("channelId"))
+        except (TypeError, ValueError):
+            return web.json_response({"error": "Select a valid Discord channel."}, status=400)
+
+        raw_role_id = payload.get("pingRoleId")
+        ping_role_id = None
+        if raw_role_id is not None and str(raw_role_id).strip() != "":
+            try:
+                ping_role_id = int(raw_role_id)
+            except (TypeError, ValueError):
+                return web.json_response({"error": "Invalid Discord role ID."}, status=400)
+
+        guild_id = None
+        valid_role_ids = set()
+        if list_discord_targets_callback is not None:
+            targets_payload = list_discord_targets_callback()
+            matched_channel = next(
+                (channel for channel in targets_payload.get("channels", []) if int(channel["channelId"]) == channel_id),
+                None,
+            )
+            if matched_channel is None:
+                return web.json_response(
+                    {"error": "Bot cannot post to that Discord channel. Pick one from the dropdown."},
+                    status=400,
+                )
+            guild_id = int(matched_channel["guildId"])
+            valid_role_ids = {
+                int(role["roleId"])
+                for role in targets_payload.get("roles", [])
+                if int(role["guildId"]) == guild_id
+            }
+            if ping_role_id is not None and ping_role_id not in valid_role_ids:
+                return web.json_response({"error": "Selected role does not belong to that server."}, status=400)
+        else:
+            try:
+                guild_id = int(payload.get("guildId", 1))
+            except (TypeError, ValueError):
+                guild_id = 1
+
+        raw_tables = payload.get("tables")
+        table_count = 1
+        if isinstance(raw_tables, list) and len(raw_tables) > 0:
+            table_count = max(1, min(MAX_TABLES_PER_FARM, len(raw_tables)))
+
+        try:
+            created_farm = create_weed_farm(
+                database_file_path=database_file_path,
+                guild_id=guild_id,
+                channel_id=channel_id,
+                farm_name=cleaned_name,
+                farm_mode="crew",
+                owner_user_id=0,
+                ping_role_id=ping_role_id,
+                initial_table_count=table_count,
+            )
+        except sqlite3.IntegrityError:
+            return web.json_response(
+                {"error": f'A farm named "{cleaned_name}" already exists in that Discord server.'},
+                status=409,
+            )
+
+        farm_settings_updates = {}
+        formula_value = payload.get("formulaMode")
+        if formula_value in (FORMULA_TIME_REDUCTION, FORMULA_SPEED_MULTIPLIER):
+            farm_settings_updates["formula_mode"] = formula_value
+        if "warningFiveMinutesEnabled" in payload:
+            farm_settings_updates["warning_five_minutes_enabled"] = 1 if payload["warningFiveMinutesEnabled"] else 0
+        if "notorietyBonusPercent" in payload:
+            try:
+                bonus_value = float(payload["notorietyBonusPercent"])
+                if math.isfinite(bonus_value) and 0 <= bonus_value <= 500:
+                    farm_settings_updates["notoriety_bonus_percent"] = bonus_value
+            except (TypeError, ValueError):
+                pass
+        if farm_settings_updates:
+            update_farm_fields(database_file_path, created_farm["farm_id"], farm_settings_updates)
+
+        if isinstance(raw_tables, list) and len(raw_tables) > 0:
+            created_tables = list_tables_for_farm(database_file_path, created_farm["farm_id"])
+            now_unix = int(time.time())
+            for index, raw_table in enumerate(raw_tables[: len(created_tables)]):
+                if not isinstance(raw_table, dict):
+                    continue
+                target_table = created_tables[index]
+                green_count = max(0, int(raw_table.get("uncommonBushCount", 0) or 0))
+                purple_count = max(0, int(raw_table.get("epicBushCount", 0) or 0))
+                gold_count = max(0, int(raw_table.get("legendaryBushCount", 0) or 0))
+                while (green_count + purple_count + gold_count) > MAX_BUSHES_PER_TABLE:
+                    if gold_count > 0:
+                        gold_count -= 1
+                    elif purple_count > 0:
+                        purple_count -= 1
+                    else:
+                        green_count -= 1
+
+                custom_minutes = raw_table.get("customDurationMinutes")
+                if custom_minutes is not None:
+                    try:
+                        parsed_custom = float(custom_minutes)
+                        custom_minutes = parsed_custom if (math.isfinite(parsed_custom) and 1 <= parsed_custom <= 1440) else None
+                    except (TypeError, ValueError):
+                        custom_minutes = None
+
+                table_updates = {
+                    "fan_count": clamp_booster_count(raw_table.get("fanCount", 0)),
+                    "water_pump_count": clamp_booster_count(raw_table.get("waterPumpCount", 0)),
+                    "uv_lamp_count": clamp_booster_count(raw_table.get("uvLampCount", 0)),
+                    "custom_duration_minutes": custom_minutes,
+                    "uncommon_bush_count": green_count,
+                    "epic_bush_count": purple_count,
+                    "legendary_bush_count": gold_count,
+                }
+
+                if raw_table.get("isTimerRunning") and raw_table.get("timerReadyAtMs"):
+                    try:
+                        ready_unix = int(round(float(raw_table["timerReadyAtMs"]) / 1000.0))
+                        started_unix = (
+                            int(round(float(raw_table["timerStartedAtMs"]) / 1000.0))
+                            if raw_table.get("timerStartedAtMs")
+                            else now_unix
+                        )
+                        if ready_unix > now_unix - 86400 and ready_unix < now_unix + 86400:
+                            remaining_secs = ready_unix - now_unix
+                            table_updates.update(
+                                {
+                                    "is_timer_running": 1,
+                                    "timer_started_at_unix": started_unix,
+                                    "timer_ready_at_unix": ready_unix,
+                                    "five_minute_warning_sent": 1 if remaining_secs <= FIVE_MINUTE_WARNING_SECONDS else 0,
+                                    "ready_alert_sent": 1 if remaining_secs <= 0 else 0,
+                                }
+                            )
+                    except (TypeError, ValueError):
+                        pass
+
+                update_table_fields(database_file_path, target_table["table_id"], table_updates)
+
+        if on_farm_created_callback is not None:
+            await on_farm_created_callback(created_farm["farm_id"])
+
+        refreshed_farm = find_farm_by_id(database_file_path, created_farm["farm_id"])
+        return web.json_response(
+            serialize_farm_state_payload(database_file_path, refreshed_farm),
+            status=201,
+        )
 
     async def handle_get_farm(request):
         try:
@@ -468,7 +635,9 @@ def build_web_sync_aiohttp_app(
         return web.json_response(serialize_farm_state_payload(database_file_path, refreshed_farm))
 
     web_app.router.add_get("/health", handle_health_check)
+    web_app.router.add_get("/api/discord-targets", handle_list_discord_targets)
     web_app.router.add_get("/api/farms", handle_list_farms)
+    web_app.router.add_post("/api/farms", handle_create_farm_from_web)
     web_app.router.add_get("/api/farms/{farm_id}", handle_get_farm)
     web_app.router.add_post("/api/farms/{farm_id}/action", handle_farm_action)
     return web_app

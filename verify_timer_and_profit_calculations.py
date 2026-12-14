@@ -372,7 +372,17 @@ def verify_web_sync_api():
                 initial_table_count=1,
             )
 
-            app = build_web_sync_aiohttp_app(db_path)
+            def fake_discord_targets():
+                return {
+                    "channels": [
+                        {"guildId": "1", "guildName": "Squad Server", "channelId": "222", "channelName": "weed-farm"}
+                    ],
+                    "roles": [
+                        {"guildId": "1", "roleId": "333", "roleName": "Farmers"}
+                    ],
+                }
+
+            app = build_web_sync_aiohttp_app(db_path, list_discord_targets_callback=fake_discord_targets)
             runner = web.AppRunner(app)
             await runner.setup()
             site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -459,6 +469,35 @@ def verify_web_sync_api():
                         state = await resp.json()
                         assert state["totalHarvestCount"] == 1
                         assert state["recentHarvests"][0]["harvestedByName"] == "WebPlayer"
+
+                    # Create a new farm from website carrying over existing website tables/boosters/bushes
+                    async with session.get(f"{base_url}/api/discord-targets", headers=valid_headers) as resp:
+                        assert resp.status == 200
+                        targets = await resp.json()
+                        assert targets["channels"][0]["channelName"] == "weed-farm"
+
+                    async with session.post(
+                        f"{base_url}/api/farms",
+                        headers=valid_headers,
+                        json={
+                            "farmName": "Web Created Room",
+                            "channelId": "222",
+                            "pingRoleId": "333",
+                            "formulaMode": "time_reduction",
+                            "notorietyBonusPercent": 15,
+                            "tables": [
+                                {"uvLampCount": 1, "uncommonBushCount": 6},
+                                {"fanCount": 1, "waterPumpCount": 1, "uvLampCount": 1, "legendaryBushCount": 6},
+                            ],
+                        },
+                    ) as resp:
+                        assert resp.status == 201
+                        created_state = await resp.json()
+                        assert created_state["farmName"] == "Web Created Room"
+                        assert len(created_state["tables"]) == 2
+                        assert created_state["tables"][0]["uvLampCount"] == 1
+                        assert created_state["tables"][0]["uncommonBushCount"] == 6
+                        assert created_state["tables"][1]["legendaryBushCount"] == 6
             finally:
                 if previous_passcode is None:
                     os.environ.pop("WEB_SYNC_PASSCODE", None)

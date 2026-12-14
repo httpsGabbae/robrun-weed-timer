@@ -1319,6 +1319,7 @@ async def check_and_send_farm_timer_alerts():
             ready_unix = table_entry["timer_ready_at_unix"]
             seconds_until_ready = ready_unix - current_unix_time
             ping_mention = build_ping_target_mention(table_entry)
+            ping_prefix = f"{ping_mention} " if ping_mention.startswith("<@") else ""
             table_label = f"**{table_entry['farm_name']} — Table {table_entry['table_number']}**"
 
             if not table_entry["ready_alert_sent"] and seconds_until_ready <= 0:
@@ -1327,7 +1328,7 @@ async def check_and_send_farm_timer_alerts():
                     try:
                         await alert_channel.send(
                             content=(
-                                f"🌿 {ping_mention} {table_label} is **READY TO HARVEST!**\n"
+                                f"🌿 {ping_prefix}{table_label} is **READY TO HARVEST!**\n"
                                 "Click below once harvested to log it and restart this table's timer."
                             ),
                             view=build_ready_ping_buttons(table_entry["table_id"], table_entry["table_number"]),
@@ -1364,7 +1365,7 @@ async def check_and_send_farm_timer_alerts():
                     try:
                         await alert_channel.send(
                             content=(
-                                f"⏳ {ping_mention} {table_label} is ready "
+                                f"⏳ {ping_prefix}{table_label} is ready "
                                 f"**<t:{ready_unix}:R>** (at <t:{ready_unix}:t>) — head back to base!"
                             )
                         )
@@ -1402,14 +1403,73 @@ async def wait_until_bot_ready_for_alerts():
     await bot_client.wait_until_ready()
 
 
+def collect_discord_channels_and_roles_for_web():
+    channels_list = []
+    roles_list = []
+
+    for guild in bot_client.guilds:
+        bot_member = guild.me
+        for text_channel in guild.text_channels:
+            if bot_member is not None:
+                permissions = text_channel.permissions_for(bot_member)
+                if not (permissions.view_channel and permissions.send_messages):
+                    continue
+            channels_list.append(
+                {
+                    "guildId": str(guild.id),
+                    "guildName": guild.name,
+                    "channelId": str(text_channel.id),
+                    "channelName": text_channel.name,
+                }
+            )
+        for role in guild.roles:
+            if role.is_default() or role.managed:
+                continue
+            roles_list.append(
+                {
+                    "guildId": str(guild.id),
+                    "roleId": str(role.id),
+                    "roleName": role.name,
+                }
+            )
+
+    return {"channels": channels_list, "roles": roles_list}
+
+
+async def post_initial_discord_dashboard_for_web_farm(farm_id):
+    farm_record = find_farm_by_id(DATABASE_FILE_PATH, farm_id)
+    if farm_record is None:
+        return
+    target_channel = await fetch_text_channel(farm_record["channel_id"])
+    if target_channel is None:
+        return
+
+    table_records = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+    dashboard_embed = build_farm_dashboard_embed(farm_record, table_records, [])
+    dashboard_buttons = build_farm_dashboard_buttons(farm_record, table_records)
+    try:
+        sent_message = await target_channel.send(embed=dashboard_embed, view=dashboard_buttons)
+        update_farm_fields(
+            DATABASE_FILE_PATH,
+            farm_id,
+            {
+                "dashboard_channel_id": sent_message.channel.id,
+                "dashboard_message_id": sent_message.id,
+            },
+        )
+    except (discord.Forbidden, discord.HTTPException) as send_error:
+        capture_and_store_bot_error(f"web_create_dashboard:farm_{farm_id}", send_error)
+
+
 async def trigger_web_test_alarm_in_discord(farm_record, actor_name):
     alert_channel = await fetch_text_channel(farm_record["channel_id"])
     if alert_channel is None:
         raise RuntimeError(f"Could not access Discord channel {farm_record['channel_id']} for test alarm.")
     ping_mention = build_ping_target_mention(farm_record)
+    ping_prefix = f"{ping_mention} " if ping_mention.startswith("<@") else ""
     await alert_channel.send(
         content=(
-            f"🧪 **[WEB TEST ALARM]** 🌿 {ping_mention} **{farm_record['farm_name']}** "
+            f"🧪 **[WEB TEST ALARM]** 🌿 {ping_prefix}**{farm_record['farm_name']}** "
             f"live Railway website sync is connected! (Triggered from website by {actor_name})"
         ),
         view=build_test_alarm_buttons(),
@@ -1426,6 +1486,8 @@ async def ensure_web_sync_server_running():
         database_file_path=DATABASE_FILE_PATH,
         on_farm_updated_callback=refresh_farm_dashboard_message,
         on_test_alarm_callback=trigger_web_test_alarm_in_discord,
+        list_discord_targets_callback=collect_discord_channels_and_roles_for_web,
+        on_farm_created_callback=post_initial_discord_dashboard_for_web_farm,
     )
     runner = web.AppRunner(web_app)
     await runner.setup()

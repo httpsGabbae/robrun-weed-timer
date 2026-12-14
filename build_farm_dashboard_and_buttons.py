@@ -41,7 +41,9 @@ def parse_minutes_input(raw_minutes_text):
 def build_ping_target_mention(farm_record):
     if farm_record["farm_mode"] == "crew" and farm_record["ping_role_id"]:
         return f"<@&{farm_record['ping_role_id']}>"
-    return f"<@{farm_record['owner_user_id']}>"
+    if farm_record.get("owner_user_id"):
+        return f"<@{farm_record['owner_user_id']}>"
+    return "Channel alert"
 
 
 def format_short_table_boosters(table_record):
