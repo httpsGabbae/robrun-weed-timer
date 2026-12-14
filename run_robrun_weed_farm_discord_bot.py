@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import time
+import traceback
 from typing import Literal, Optional
 
 import discord
@@ -14,6 +15,7 @@ from build_farm_dashboard_and_buttons import (
     SyncRemainingTimeModal,
     build_booster_settings_buttons,
     build_booster_settings_embed,
+    build_error_logs_embed,
     build_farm_dashboard_buttons,
     build_farm_dashboard_embed,
     build_farm_help_embed,
@@ -31,14 +33,17 @@ from calculate_grow_cycle_and_profit_estimates import (
     format_duration_text,
 )
 from manage_farm_timer_sqlite_database import (
+    clear_bot_error_logs,
     create_weed_farm,
     delete_weed_farm,
     find_farm_by_id,
     find_farm_by_name,
     initialize_farm_database,
     list_farms_in_guild,
+    list_recent_bot_error_logs,
     list_recent_harvest_entries,
     list_running_farms,
+    record_bot_error_log,
     record_farm_harvest_and_restart,
     reset_farm_stats_for_wipe,
     resolve_database_file_path,
@@ -54,6 +59,48 @@ initialize_farm_database(DATABASE_FILE_PATH)
 DISCORD_INTENTS = discord.Intents.default()
 bot_client = discord.Client(intents=DISCORD_INTENTS)
 slash_command_tree = app_commands.CommandTree(bot_client)
+
+
+def capture_and_store_bot_error(error_source, error_details):
+    formatted_traceback = "".join(
+        traceback.format_exception(type(error_details), error_details, error_details.__traceback__)
+    )
+    bot_token_value = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+    if bot_token_value:
+        formatted_traceback = formatted_traceback.replace(bot_token_value, "[REDACTED_TOKEN]")
+
+    print(f"[ERROR] {error_source}:\n{formatted_traceback}")
+    summary_lines = [line.strip() for line in formatted_traceback.splitlines() if line.strip()]
+    concise_summary = f"{type(error_details).__name__}: {error_details}"
+    if len(summary_lines) >= 2:
+        concise_summary = f"{concise_summary}\n{summary_lines[-2]}"
+    if bot_token_value:
+        concise_summary = concise_summary.replace(bot_token_value, "[REDACTED_TOKEN]")
+
+    try:
+        record_bot_error_log(
+            database_file_path=DATABASE_FILE_PATH,
+            error_source=error_source,
+            error_message=concise_summary,
+            occurred_at_unix=int(time.time()),
+        )
+    except Exception as storage_error:
+        print(f"[ERROR] Failed to write bot_error_logs: {storage_error}")
+
+
+async def send_interaction_error_reply(discord_interaction, error_source, error_details):
+    capture_and_store_bot_error(error_source, error_details)
+    user_notice = (
+        f"⚠️ Something went wrong (`{type(error_details).__name__}`). "
+        "Server admins can run `/farm-errors` to inspect the full log."
+    )
+    try:
+        if not discord_interaction.response.is_done():
+            await discord_interaction.response.send_message(user_notice, ephemeral=True)
+        else:
+            await discord_interaction.followup.send(user_notice, ephemeral=True)
+    except discord.HTTPException:
+        pass
 
 
 def can_user_control_farm(discord_interaction, farm_record):
@@ -192,11 +239,11 @@ async def handle_sync_modal_submission(discord_interaction, farm_id, remaining_m
             "ready_alert_sent": 0,
         },
     )
-    await refresh_farm_dashboard_message(updated_farm)
     await discord_interaction.response.send_message(
         f"⏱️ Synced **{updated_farm['farm_name']}** — ready <t:{next_ready_unix}:R> (at <t:{next_ready_unix}:t>).",
         ephemeral=True,
     )
+    await refresh_farm_dashboard_message(updated_farm)
 
 
 async def handle_custom_minutes_modal_submission(discord_interaction, farm_id, custom_minutes):
@@ -216,8 +263,6 @@ async def handle_custom_minutes_modal_submission(discord_interaction, farm_id, c
         farm_id,
         {"custom_duration_minutes": custom_minutes},
     )
-    await refresh_farm_dashboard_message(updated_farm)
-
     if custom_minutes is None:
         confirmation_text = f"↩️ Cleared custom duration for **{updated_farm['farm_name']}** — back to booster presets."
     else:
@@ -228,6 +273,7 @@ async def handle_custom_minutes_modal_submission(discord_interaction, farm_id, c
         )
 
     await discord_interaction.response.send_message(confirmation_text, ephemeral=True)
+    await refresh_farm_dashboard_message(updated_farm)
 
 
 async def handle_profit_modal_submission(
@@ -259,13 +305,12 @@ async def handle_profit_modal_submission(
             "notoriety_bonus_percent": notoriety_bonus,
         },
     )
-    await refresh_farm_dashboard_message(updated_farm)
-
     _, average_payout = compute_farm_cycle_and_average_payout(updated_farm)
     await discord_interaction.response.send_message(
         f"💰 Updated profit setup for **{updated_farm['farm_name']}** (avg **${average_payout:,}** per harvest).",
         ephemeral=True,
     )
+    await refresh_farm_dashboard_message(updated_farm)
 
 
 @slash_command_tree.command(name="farm-create", description="Create a new ROB RUN weed farm timer and post its dashboard.")
@@ -400,11 +445,11 @@ async def slash_farm_start(
             "ready_alert_sent": 0,
         },
     )
-    await refresh_farm_dashboard_message(updated_farm)
     await discord_interaction.response.send_message(
         f"▶️ Started **{updated_farm['farm_name']}** (`{format_duration_text(cycle_seconds)}`) — ready <t:{next_ready_unix}:R> (at <t:{next_ready_unix}:t>).",
         ephemeral=True,
     )
+    await refresh_farm_dashboard_message(updated_farm)
 
 
 @slash_command_tree.command(name="farm-harvest", description="Log a harvest and immediately restart the grow countdown.")
@@ -439,11 +484,11 @@ async def slash_farm_harvest(
         next_ready_unix_time=next_ready_unix,
         estimated_payout=average_payout,
     )
-    await refresh_farm_dashboard_message(updated_farm)
     await discord_interaction.response.send_message(
         f"🌿 Logged harvest #{updated_farm['total_harvest_count']} for **{updated_farm['farm_name']}**! "
         f"Next harvest <t:{next_ready_unix}:R> (at <t:{next_ready_unix}:t>).",
     )
+    await refresh_farm_dashboard_message(updated_farm)
 
 
 @slash_command_tree.command(name="farm-stop", description="Stop/pause a farm's active countdown.")
@@ -476,8 +521,8 @@ async def slash_farm_stop(
             "ready_alert_sent": 0,
         },
     )
-    await refresh_farm_dashboard_message(updated_farm)
     await discord_interaction.response.send_message(f"⏸️ Stopped timer for **{updated_farm['farm_name']}**.", ephemeral=True)
+    await refresh_farm_dashboard_message(updated_farm)
 
 
 @slash_command_tree.command(name="farm-sync", description="Sync an in-progress farm timer by entering exact time remaining.")
@@ -611,6 +656,41 @@ async def slash_farm_help(discord_interaction: discord.Interaction):
     await discord_interaction.response.send_message(embed=build_farm_help_embed(), ephemeral=True)
 
 
+@slash_command_tree.command(name="farm-errors", description="View or clear recent bot error logs (server admins only).")
+@app_commands.describe(clear_logs="Set to True to clear stored error logs")
+async def slash_farm_errors(
+    discord_interaction: discord.Interaction,
+    clear_logs: bool = False,
+):
+    if discord_interaction.guild_id is None:
+        await discord_interaction.response.send_message("Run this command inside a server text channel.", ephemeral=True)
+        return
+    if not getattr(discord_interaction.user.guild_permissions, "manage_guild", False):
+        await discord_interaction.response.send_message(
+            "Only server admins (`Manage Server`) can view or clear bot error logs.",
+            ephemeral=True,
+        )
+        return
+
+    if clear_logs:
+        clear_bot_error_logs(DATABASE_FILE_PATH)
+        await discord_interaction.response.send_message("🧹 Cleared all stored bot error logs.", ephemeral=True)
+        return
+
+    recent_errors = list_recent_bot_error_logs(DATABASE_FILE_PATH, entry_limit=8)
+    await discord_interaction.response.send_message(
+        embed=build_error_logs_embed(recent_errors),
+        ephemeral=True,
+    )
+
+
+@slash_command_tree.error
+async def handle_slash_command_error(discord_interaction: discord.Interaction, error_details: app_commands.AppCommandError):
+    command_name = discord_interaction.command.name if discord_interaction.command else "unknown"
+    original_error = getattr(error_details, "original", error_details)
+    await send_interaction_error_reply(discord_interaction, f"slash:{command_name}", original_error)
+
+
 @bot_client.event
 async def on_interaction(discord_interaction: discord.Interaction):
     if discord_interaction.type != discord.InteractionType.component:
@@ -622,6 +702,13 @@ async def on_interaction(discord_interaction: discord.Interaction):
         return
 
     action_name, farm_id_text = button_custom_id.split(":", 1)
+    try:
+        await process_farm_button_interaction(discord_interaction, action_name, farm_id_text)
+    except Exception as error_details:
+        await send_interaction_error_reply(discord_interaction, f"button:{action_name}", error_details)
+
+
+async def process_farm_button_interaction(discord_interaction, action_name, farm_id_text):
     try:
         farm_id = int(farm_id_text)
     except ValueError:
@@ -744,13 +831,22 @@ async def on_interaction(discord_interaction: discord.Interaction):
 
     if action_name == "robrun_open_sync":
         await discord_interaction.response.send_modal(
-            SyncRemainingTimeModal(farm_id, farm_record["farm_name"], handle_sync_modal_submission)
+            SyncRemainingTimeModal(
+                farm_id,
+                farm_record["farm_name"],
+                handle_sync_modal_submission,
+                on_error_handler=send_interaction_error_reply,
+            )
         )
         return
 
     if action_name == "robrun_open_profit":
         await discord_interaction.response.send_modal(
-            ProfitSetupModal(farm_record, handle_profit_modal_submission)
+            ProfitSetupModal(
+                farm_record,
+                handle_profit_modal_submission,
+                on_error_handler=send_interaction_error_reply,
+            )
         )
         return
 
@@ -805,6 +901,7 @@ async def on_interaction(discord_interaction: discord.Interaction):
                 farm_record["farm_name"],
                 farm_record["custom_duration_minutes"],
                 handle_custom_minutes_modal_submission,
+                on_error_handler=send_interaction_error_reply,
             )
         )
         return
@@ -848,7 +945,8 @@ async def check_and_send_farm_timer_alerts():
                         ),
                         view=build_ready_ping_buttons(farm_record["farm_id"]),
                     )
-                except (discord.Forbidden, discord.HTTPException):
+                except (discord.Forbidden, discord.HTTPException) as send_error:
+                    capture_and_store_bot_error(f"alert_ready:farm_{farm_record['farm_id']}", send_error)
                     continue
 
             updated_farm = update_farm_fields(
@@ -875,7 +973,8 @@ async def check_and_send_farm_timer_alerts():
                             f"**<t:{ready_unix}:R>** (at <t:{ready_unix}:t>) — head back to base!"
                         )
                     )
-                except (discord.Forbidden, discord.HTTPException):
+                except (discord.Forbidden, discord.HTTPException) as send_error:
+                    capture_and_store_bot_error(f"alert_5m_warning:farm_{farm_record['farm_id']}", send_error)
                     continue
 
             update_farm_fields(
@@ -883,6 +982,11 @@ async def check_and_send_farm_timer_alerts():
                 farm_record["farm_id"],
                 {"five_minute_warning_sent": 1},
             )
+
+
+@check_and_send_farm_timer_alerts.error
+async def handle_alert_loop_error(error_details):
+    capture_and_store_bot_error("alert_loop", error_details)
 
 
 @check_and_send_farm_timer_alerts.before_loop
@@ -894,10 +998,18 @@ async def wait_until_bot_ready_for_alerts():
 async def on_ready():
     target_guild_id_text = os.getenv("DISCORD_GUILD_ID", "").strip()
     if target_guild_id_text:
-        target_guild = discord.Object(id=int(target_guild_id_text))
-        slash_command_tree.copy_global_to(guild=target_guild)
-        await slash_command_tree.sync(guild=target_guild)
-        print(f"Synced slash commands to guild {target_guild_id_text}.")
+        if target_guild_id_text.isdigit():
+            target_guild = discord.Object(id=int(target_guild_id_text))
+            slash_command_tree.copy_global_to(guild=target_guild)
+            await slash_command_tree.sync(guild=target_guild)
+            print(f"Synced slash commands to guild {target_guild_id_text}.")
+        else:
+            capture_and_store_bot_error(
+                "startup:DISCORD_GUILD_ID",
+                ValueError(f"DISCORD_GUILD_ID must be a numeric Server ID, got '{target_guild_id_text}'. Falling back to global sync."),
+            )
+            await slash_command_tree.sync()
+            print("Synced global slash commands (DISCORD_GUILD_ID was non-numeric).")
     else:
         await slash_command_tree.sync()
         print("Synced global slash commands.")

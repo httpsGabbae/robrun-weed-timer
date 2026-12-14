@@ -109,6 +109,16 @@ def initialize_farm_database(database_file_path):
             )
             """
         )
+        database_connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bot_error_logs (
+                error_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                occurred_at_unix INTEGER NOT NULL,
+                error_source TEXT NOT NULL,
+                error_message TEXT NOT NULL
+            )
+            """
+        )
 
 
 def create_weed_farm(
@@ -315,3 +325,53 @@ def delete_weed_farm(database_file_path, farm_id):
             "DELETE FROM weed_farms WHERE farm_id = ?",
             (farm_id,),
         )
+
+
+def record_bot_error_log(
+    database_file_path,
+    error_source,
+    error_message,
+    occurred_at_unix,
+    max_stored_entries=50,
+):
+    trimmed_source = str(error_source)[:80]
+    trimmed_message = str(error_message)[:800]
+    with open_database_connection(database_file_path) as database_connection:
+        database_connection.execute(
+            """
+            INSERT INTO bot_error_logs (occurred_at_unix, error_source, error_message)
+            VALUES (?, ?, ?)
+            """,
+            (int(occurred_at_unix), trimmed_source, trimmed_message),
+        )
+        database_connection.execute(
+            """
+            DELETE FROM bot_error_logs
+            WHERE error_id NOT IN (
+                SELECT error_id
+                FROM bot_error_logs
+                ORDER BY error_id DESC
+                LIMIT ?
+            )
+            """,
+            (max_stored_entries,),
+        )
+
+
+def list_recent_bot_error_logs(database_file_path, entry_limit=10):
+    with open_database_connection(database_file_path) as database_connection:
+        error_rows = database_connection.execute(
+            """
+            SELECT *
+            FROM bot_error_logs
+            ORDER BY error_id DESC
+            LIMIT ?
+            """,
+            (entry_limit,),
+        ).fetchall()
+    return [dict(error_row) for error_row in error_rows]
+
+
+def clear_bot_error_logs(database_file_path):
+    with open_database_connection(database_file_path) as database_connection:
+        database_connection.execute("DELETE FROM bot_error_logs")

@@ -1,7 +1,15 @@
+import asyncio
 import os
 import tempfile
 
-from build_farm_dashboard_and_buttons import build_farm_help_embed, parse_minutes_input
+from build_farm_dashboard_and_buttons import (
+    CustomCycleMinutesModal,
+    ProfitSetupModal,
+    SyncRemainingTimeModal,
+    build_error_logs_embed,
+    build_farm_help_embed,
+    parse_minutes_input,
+)
 from calculate_grow_cycle_and_profit_estimates import (
     FORMULA_SPEED_MULTIPLIER,
     FORMULA_TIME_REDUCTION,
@@ -10,12 +18,15 @@ from calculate_grow_cycle_and_profit_estimates import (
     format_duration_text,
 )
 from manage_farm_timer_sqlite_database import (
+    clear_bot_error_logs,
     create_weed_farm,
     delete_weed_farm,
     find_farm_by_name,
     initialize_farm_database,
+    list_recent_bot_error_logs,
     list_recent_harvest_entries,
     list_running_farms,
+    record_bot_error_log,
     record_farm_harvest_and_restart,
     reset_farm_stats_for_wipe,
     update_farm_fields,
@@ -111,6 +122,15 @@ def verify_sqlite_persistence():
         delete_weed_farm(test_database_path, created_farm["farm_id"])
         assert find_farm_by_name(test_database_path, 1001, "Crew Base") is None
 
+        record_bot_error_log(test_database_path, "button:test", "ValueError: sample failure", 12345)
+        stored_errors = list_recent_bot_error_logs(test_database_path)
+        assert len(stored_errors) == 1
+        assert stored_errors[0]["error_source"] == "button:test"
+        error_embed = build_error_logs_embed(stored_errors)
+        assert len(error_embed.fields) == 1
+        clear_bot_error_logs(test_database_path)
+        assert list_recent_bot_error_logs(test_database_path) == []
+
 
 def verify_help_embed():
     help_embed = build_farm_help_embed()
@@ -130,10 +150,39 @@ def verify_help_embed():
         "/farm-stats",
         "/farm-wipe",
         "/farm-delete",
+        "/farm-errors",
         "/farm-help",
     ]
     for command_text in expected_commands:
         assert command_text in all_help_text, f"Missing {command_text} from help embed"
+
+
+def verify_discord_modal_limits():
+    long_farm_name = "A" * 40
+    sample_farm = {
+        "farm_id": 1,
+        "farm_name": long_farm_name,
+        "uncommon_bush_count": 2,
+        "epic_bush_count": 4,
+        "legendary_bush_count": 6,
+        "notoriety_bonus_percent": 15,
+    }
+
+    async def inspect_modals():
+        async def noop_handler(*unused_args):
+            return None
+
+        modals_to_check = [
+            SyncRemainingTimeModal(1, long_farm_name, noop_handler),
+            CustomCycleMinutesModal(1, long_farm_name, 30, noop_handler),
+            ProfitSetupModal(sample_farm, noop_handler),
+        ]
+        for modal in modals_to_check:
+            assert len(modal.title) <= 45, f"Modal title too long: {modal.title}"
+            for modal_item in modal.children:
+                assert len(modal_item.label) <= 45, f"Input label too long ({len(modal_item.label)}): {modal_item.label}"
+
+    asyncio.run(inspect_modals())
 
 
 if __name__ == "__main__":
@@ -141,4 +190,5 @@ if __name__ == "__main__":
     verify_profit_math()
     verify_sqlite_persistence()
     verify_help_embed()
-    print("All ROB RUN weed farm timer, profit, help, and SQLite checks passed.")
+    verify_discord_modal_limits()
+    print("All ROB RUN weed farm timer, profit, help, modal, and SQLite checks passed.")

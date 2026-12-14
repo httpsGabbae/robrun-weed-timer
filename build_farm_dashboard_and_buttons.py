@@ -397,6 +397,7 @@ def build_farm_help_embed():
             "`/farm-create` — Create a **personal** (`@you`) or shared **crew** (`@role`) farm and post its live dashboard.\n"
             "`/farm-dashboard` — Post or move a farm's interactive button dashboard to this channel.\n"
             "`/farm-stats` — View every farm in this server, or detailed harvest history for one farm.\n"
+            "`/farm-errors` — View or clear recent bot error logs (server admins only).\n"
             "`/farm-help` — Show this command and button guide."
         ),
         inline=False,
@@ -432,11 +433,37 @@ def build_farm_help_embed():
     return help_embed
 
 
+def build_error_logs_embed(error_log_entries):
+    if not error_log_entries:
+        return discord.Embed(
+            title="🪵 Bot Error Logs",
+            description="No errors recorded! Everything has been running cleanly.",
+            color=discord.Color.green(),
+        )
+
+    logs_embed = discord.Embed(
+        title=f"🪵 Recent Bot Error Logs (Last {len(error_log_entries)})",
+        description="Run `/farm-errors clear_logs:True` to clear this list.",
+        color=discord.Color.orange(),
+    )
+    for error_entry in error_log_entries[:8]:
+        short_message = error_entry["error_message"].replace("```", "'''")
+        if len(short_message) > 350:
+            short_message = short_message[:347] + "..."
+        logs_embed.add_field(
+            name=f"#{error_entry['error_id']} • {error_entry['error_source']}",
+            value=f"<t:{error_entry['occurred_at_unix']}:R>\n```{short_message}```",
+            inline=False,
+        )
+    return logs_embed
+
+
 class SyncRemainingTimeModal(discord.ui.Modal):
-    def __init__(self, farm_id, farm_name, on_submit_handler):
+    def __init__(self, farm_id, farm_name, on_submit_handler, on_error_handler=None):
         super().__init__(title=f"Sync Time — {farm_name[:30]}")
         self.farm_id = farm_id
         self.on_submit_handler = on_submit_handler
+        self.on_error_handler = on_error_handler
         self.remaining_time_input = discord.ui.TextInput(
             label="Time Remaining (minutes or mm:ss)",
             placeholder="Examples: 14, 14.5, or 14:30",
@@ -464,12 +491,17 @@ class SyncRemainingTimeModal(discord.ui.Modal):
 
         await self.on_submit_handler(discord_interaction, self.farm_id, remaining_minutes)
 
+    async def on_error(self, discord_interaction, error_details):
+        if self.on_error_handler is not None:
+            await self.on_error_handler(discord_interaction, "modal:SyncRemainingTimeModal", error_details)
+
 
 class CustomCycleMinutesModal(discord.ui.Modal):
-    def __init__(self, farm_id, farm_name, current_custom_minutes, on_submit_handler):
+    def __init__(self, farm_id, farm_name, current_custom_minutes, on_submit_handler, on_error_handler=None):
         super().__init__(title=f"Custom Cycle — {farm_name[:28]}")
         self.farm_id = farm_id
         self.on_submit_handler = on_submit_handler
+        self.on_error_handler = on_error_handler
         default_text = ""
         if current_custom_minutes is not None and current_custom_minutes > 0:
             default_text = f"{current_custom_minutes:g}"
@@ -507,12 +539,17 @@ class CustomCycleMinutesModal(discord.ui.Modal):
 
         await self.on_submit_handler(discord_interaction, self.farm_id, parsed_minutes)
 
+    async def on_error(self, discord_interaction, error_details):
+        if self.on_error_handler is not None:
+            await self.on_error_handler(discord_interaction, "modal:CustomCycleMinutesModal", error_details)
+
 
 class ProfitSetupModal(discord.ui.Modal):
-    def __init__(self, farm_record, on_submit_handler):
+    def __init__(self, farm_record, on_submit_handler, on_error_handler=None):
         super().__init__(title=f"Profit Setup — {farm_record['farm_name'][:28]}")
         self.farm_id = farm_record["farm_id"]
         self.on_submit_handler = on_submit_handler
+        self.on_error_handler = on_error_handler
 
         self.uncommon_count_input = discord.ui.TextInput(
             label="Uncommon Bushes ($4,000/bag)",
@@ -533,7 +570,7 @@ class ProfitSetupModal(discord.ui.Modal):
             max_length=4,
         )
         self.notoriety_bonus_input = discord.ui.TextInput(
-            label="Notoriety / Price Bonus % (optional, 0 = base)",
+            label="Notoriety Bonus % (0 for base price)",
             default=f"{farm_record['notoriety_bonus_percent']:g}",
             required=True,
             max_length=6,
@@ -579,3 +616,7 @@ class ProfitSetupModal(discord.ui.Modal):
             legendary_count,
             notoriety_bonus,
         )
+
+    async def on_error(self, discord_interaction, error_details):
+        if self.on_error_handler is not None:
+            await self.on_error_handler(discord_interaction, "modal:ProfitSetupModal", error_details)
