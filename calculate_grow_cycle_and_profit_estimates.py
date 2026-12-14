@@ -3,7 +3,7 @@ BASE_GROW_DURATION_SECONDS = 3600
 FAN_BOOST_PERCENT = 12
 WATER_PUMP_BOOST_PERCENT = 14
 UV_LAMP_BOOST_PERCENT = 24
-MAX_BOOSTERS_PER_TYPE = 3
+MAX_BOOSTERS_PER_TYPE = 1
 
 UNCOMMON_BAG_VALUE_DOLLARS = 4000
 EPIC_BAG_VALUE_DOLLARS = 6000
@@ -96,16 +96,14 @@ def describe_active_boosters(
 
     active_booster_names = []
     if safe_fan_count > 0:
-        active_booster_names.append(f"{safe_fan_count}/{MAX_BOOSTERS_PER_TYPE} Fans (+{safe_fan_count * FAN_BOOST_PERCENT}%)")
+        active_booster_names.append(f"Fan (+{FAN_BOOST_PERCENT}%)")
     if safe_pump_count > 0:
-        active_booster_names.append(
-            f"{safe_pump_count}/{MAX_BOOSTERS_PER_TYPE} Pumps (+{safe_pump_count * WATER_PUMP_BOOST_PERCENT}%)"
-        )
+        active_booster_names.append(f"Water Pump (+{WATER_PUMP_BOOST_PERCENT}%)")
     if safe_uv_count > 0:
-        active_booster_names.append(f"{safe_uv_count}/{MAX_BOOSTERS_PER_TYPE} UV Lamps (+{safe_uv_count * UV_LAMP_BOOST_PERCENT}%)")
+        active_booster_names.append(f"UV Lamp (+{UV_LAMP_BOOST_PERCENT}%)")
 
     if not active_booster_names:
-        booster_summary = "No boosters (0/3 each)"
+        booster_summary = "No boosters"
     else:
         total_percent = calculate_total_booster_percent(safe_fan_count, safe_pump_count, safe_uv_count)
         booster_summary = f"{', '.join(active_booster_names)} = +{total_percent}%"

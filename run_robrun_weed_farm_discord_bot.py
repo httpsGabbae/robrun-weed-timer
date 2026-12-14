@@ -5,6 +5,7 @@ import time
 import traceback
 from typing import Literal, Optional
 
+from aiohttp import web
 import discord
 from discord import app_commands
 from discord.ext import tasks
@@ -27,6 +28,7 @@ from build_farm_dashboard_and_buttons import (
     build_wipe_confirmation_buttons,
     parse_minutes_input,
 )
+from serve_web_sync_api_for_railway import build_web_sync_aiohttp_app
 from calculate_grow_cycle_and_profit_estimates import (
     FIVE_MINUTE_WARNING_SECONDS,
     FORMULA_SPEED_MULTIPLIER,
@@ -72,6 +74,7 @@ DISCORD_INTENTS = discord.Intents.default()
 bot_client = discord.Client(intents=DISCORD_INTENTS)
 slash_command_tree = app_commands.CommandTree(bot_client)
 has_synced_slash_commands = False
+web_sync_runner = None
 
 
 def capture_and_store_bot_error(error_source, error_details):
@@ -1399,9 +1402,45 @@ async def wait_until_bot_ready_for_alerts():
     await bot_client.wait_until_ready()
 
 
+async def trigger_web_test_alarm_in_discord(farm_record, actor_name):
+    alert_channel = await fetch_text_channel(farm_record["channel_id"])
+    if alert_channel is None:
+        raise RuntimeError(f"Could not access Discord channel {farm_record['channel_id']} for test alarm.")
+    ping_mention = build_ping_target_mention(farm_record)
+    await alert_channel.send(
+        content=(
+            f"🧪 **[WEB TEST ALARM]** 🌿 {ping_mention} **{farm_record['farm_name']}** "
+            f"live Railway website sync is connected! (Triggered from website by {actor_name})"
+        ),
+        view=build_test_alarm_buttons(),
+    )
+
+
+async def ensure_web_sync_server_running():
+    global web_sync_runner
+    if web_sync_runner is not None:
+        return
+
+    listen_port = int(os.getenv("PORT", "8080"))
+    web_app = build_web_sync_aiohttp_app(
+        database_file_path=DATABASE_FILE_PATH,
+        on_farm_updated_callback=refresh_farm_dashboard_message,
+        on_test_alarm_callback=trigger_web_test_alarm_in_discord,
+    )
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", listen_port)
+    await site.start()
+    web_sync_runner = runner
+    passcode_ready = bool(os.getenv("WEB_SYNC_PASSCODE", "").strip())
+    print(f"Web sync API listening on 0.0.0.0:{listen_port} | Passcode configured: {passcode_ready}")
+
+
 @bot_client.event
 async def on_ready():
     global has_synced_slash_commands
+    await ensure_web_sync_server_running()
+
     if not has_synced_slash_commands:
         target_guild_id_text = os.getenv("DISCORD_GUILD_ID", "").strip()
         if target_guild_id_text:

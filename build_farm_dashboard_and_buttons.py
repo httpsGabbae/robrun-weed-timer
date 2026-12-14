@@ -55,11 +55,11 @@ def format_short_table_boosters(table_record):
 
     parts = []
     if fan_count > 0:
-        parts.append(f"{fan_count}F")
+        parts.append("Fan")
     if pump_count > 0:
-        parts.append(f"{pump_count}P")
+        parts.append("Pump")
     if uv_count > 0:
-        parts.append(f"{uv_count}UV")
+        parts.append("UV")
     return "+".join(parts) if parts else "No boosters"
 
 
@@ -139,7 +139,7 @@ def build_farm_dashboard_embed(farm_record, table_records, recent_harvest_entrie
         title=f"🌿 {farm_record['farm_name']} — ROB RUN Grow Room",
         description=(
             f"**Mode:** {mode_label} | **Ping Target:** {build_ping_target_mention(farm_record)}\n"
-            "Pick a table in the dropdown below to set its boosters (0–3 each), Green/Purple/Gold bushes, or timer."
+            "Pick a table in the dropdown below to toggle boosters (1 max each), Green/Purple/Gold bushes, or timer."
         ),
         color=embed_color,
     )
@@ -381,7 +381,7 @@ def build_table_control_embed(farm_record, table_record, current_unix_time=None)
             f"**Timer:** {status_text}\n"
             f"**Cycle Length:** `{format_duration_text(cycle_seconds)}`\n"
             f"**Boosters:** {booster_summary}\n"
-            "Click **Fans**, **Pumps**, or **UV Lamps** below to cycle `0 → 1 → 2 → 3 → 0` for this table."
+            "Click **Fan**, **Water Pump**, or **UV Lamp** below to toggle On/Off (1 max each) for this table."
         ),
         color=embed_color,
     )
@@ -458,7 +458,7 @@ def build_table_control_buttons(table_record, total_table_count):
 
     control_view.add_item(
         discord.ui.Button(
-            label=f"Fans: {fan_count}/{MAX_BOOSTERS_PER_TYPE} (+{fan_count * FAN_BOOST_PERCENT}%)",
+            label=f"Fan (+{FAN_BOOST_PERCENT}%)" if fan_count > 0 else "Fan (Off)",
             emoji="🌀",
             style=discord.ButtonStyle.success if fan_count > 0 else discord.ButtonStyle.secondary,
             custom_id=f"robrun_table_cycle_fan:{table_id}",
@@ -467,7 +467,7 @@ def build_table_control_buttons(table_record, total_table_count):
     )
     control_view.add_item(
         discord.ui.Button(
-            label=f"Pumps: {pump_count}/{MAX_BOOSTERS_PER_TYPE} (+{pump_count * WATER_PUMP_BOOST_PERCENT}%)",
+            label=f"Water Pump (+{WATER_PUMP_BOOST_PERCENT}%)" if pump_count > 0 else "Water Pump (Off)",
             emoji="💧",
             style=discord.ButtonStyle.success if pump_count > 0 else discord.ButtonStyle.secondary,
             custom_id=f"robrun_table_cycle_pump:{table_id}",
@@ -476,7 +476,7 @@ def build_table_control_buttons(table_record, total_table_count):
     )
     control_view.add_item(
         discord.ui.Button(
-            label=f"UV Lamps: {uv_count}/{MAX_BOOSTERS_PER_TYPE} (+{uv_count * UV_LAMP_BOOST_PERCENT}%)",
+            label=f"UV Lamp (+{UV_LAMP_BOOST_PERCENT}%)" if uv_count > 0 else "UV Lamp (Off)",
             emoji="🟣",
             style=discord.ButtonStyle.success if uv_count > 0 else discord.ButtonStyle.secondary,
             custom_id=f"robrun_table_cycle_uv:{table_id}",
@@ -590,7 +590,7 @@ def build_farm_help_embed():
     help_embed = discord.Embed(
         title="🌿 ROB RUN Weed Farm Timer — Command & Button Guide",
         description=(
-            "Track **1–6 Grow Tables** per farm—each with its own boosters (0–3 Fans/Pumps/UV), "
+            "Track **1–6 Grow Tables** per farm—each with its own boosters (1 Fan, 1 Pump, 1 UV max), "
             "Green/Purple/Gold bushes, countdown, and alerts.\n"
             "*Tip: `farm_name` and `table_number` are optional on most commands.*"
         ),
@@ -626,7 +626,7 @@ def build_farm_help_embed():
     help_embed.add_field(
         name="🎛️ Room Dashboard & Per-Table Controls",
         value=(
-            "📋 **Table Dropdown** — Pick Table 1–6 to set that table's **0–3 Fans/Pumps/UV**, **Green/Purple/Gold bushes**, custom minutes, or harvest/sync it individually.\n"
+            "📋 **Table Dropdown** — Pick Table 1–6 to toggle **1 Fan / 1 Pump / 1 UV**, **Green/Purple/Gold bushes**, custom minutes, or harvest/sync it individually.\n"
             "🌿 **Harvest Ready / All**, ▶️ **Start All**, ⏸️ **Stop All**, ➕ **Add Table** — Fast room-wide actions.\n"
             "📐 **Formula**, ⭐ **Notoriety %**, 🔔 **5m Warn**, 🧹 **Wipe Reset** — Room-wide settings."
         ),

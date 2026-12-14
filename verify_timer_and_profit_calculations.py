@@ -3,6 +3,8 @@ import os
 import sqlite3
 import tempfile
 
+from aiohttp import ClientSession, web
+
 from build_farm_dashboard_and_buttons import (
     CustomTableCycleMinutesModal,
     RoomNotorietyModal,
@@ -44,6 +46,7 @@ from manage_farm_timer_sqlite_database import (
     reset_farm_stats_for_wipe,
     update_table_fields,
 )
+from serve_web_sync_api_for_railway import build_web_sync_aiohttp_app
 
 
 def verify_grow_cycle_math():
@@ -56,11 +59,12 @@ def verify_grow_cycle_math():
     assert calculate_grow_cycle_seconds(0, 1, 1, FORMULA_TIME_REDUCTION, None) == 2232
     assert calculate_grow_cycle_seconds(1, 1, 1, FORMULA_TIME_REDUCTION, None) == 1800
 
-    # 0-3 boosters independently per table
-    assert calculate_grow_cycle_seconds(3, 0, 0, FORMULA_TIME_REDUCTION, None) == 2304
-    assert calculate_grow_cycle_seconds(0, 0, 3, FORMULA_TIME_REDUCTION, None) == 1008
-    assert calculate_grow_cycle_seconds(3, 3, 3, FORMULA_SPEED_MULTIPLIER, None) == 1440
-    assert calculate_grow_cycle_seconds(9, 9, 9, FORMULA_SPEED_MULTIPLIER, None) == 1440
+    # Strictly 1 max each (Fan +12%, Pump +14%, UV +24% -> max +50% = 30m Reduction / 40m Speed)
+    assert calculate_grow_cycle_seconds(3, 0, 0, FORMULA_TIME_REDUCTION, None) == 3168
+    assert calculate_grow_cycle_seconds(0, 0, 3, FORMULA_TIME_REDUCTION, None) == 2736
+    assert calculate_grow_cycle_seconds(3, 3, 3, FORMULA_TIME_REDUCTION, None) == 1800
+    assert calculate_grow_cycle_seconds(3, 3, 3, FORMULA_SPEED_MULTIPLIER, None) == 2400
+    assert calculate_grow_cycle_seconds(9, 9, 9, FORMULA_SPEED_MULTIPLIER, None) == 2400
 
     assert calculate_grow_cycle_seconds(1, 1, 1, FORMULA_SPEED_MULTIPLIER, None) == 2400
     assert calculate_grow_cycle_seconds(0, 0, 0, FORMULA_SPEED_MULTIPLIER, 27.5) == 1650
@@ -353,9 +357,126 @@ def verify_help_embeds_views_and_modals():
     asyncio.run(inspect_discord_components())
 
 
+def verify_web_sync_api():
+    async def run_api_checks():
+        with tempfile.TemporaryDirectory() as temp_folder:
+            db_path = os.path.join(temp_folder, "api_test.sqlite3")
+            initialize_farm_database(db_path)
+            farm = create_weed_farm(
+                database_file_path=db_path,
+                guild_id=1,
+                channel_id=2,
+                farm_name="Crew Base",
+                farm_mode="crew",
+                owner_user_id=3,
+                initial_table_count=1,
+            )
+
+            app = build_web_sync_aiohttp_app(db_path)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            bound_port = site._server.sockets[0].getsockname()[1]
+            base_url = f"http://127.0.0.1:{bound_port}"
+
+            previous_passcode = os.environ.get("WEB_SYNC_PASSCODE")
+            previous_origin = os.environ.get("ALLOWED_WEB_ORIGIN")
+            try:
+                async with ClientSession() as session:
+                    async with session.get(f"{base_url}/health") as resp:
+                        assert resp.status == 200
+
+                    # Fail closed when passcode is unset
+                    os.environ.pop("WEB_SYNC_PASSCODE", None)
+                    async with session.get(f"{base_url}/api/farms") as resp:
+                        assert resp.status == 503
+
+                    os.environ["WEB_SYNC_PASSCODE"] = "super-secret-squad-code"
+                    os.environ["ALLOWED_WEB_ORIGIN"] = "https://wed-farm-timer-website.vercel.app"
+
+                    # Reject wrong passcode
+                    async with session.get(
+                        f"{base_url}/api/farms",
+                        headers={"Authorization": "Bearer wrong", "Origin": "https://evil.example.com"},
+                    ) as resp:
+                        assert resp.status == 401
+                        assert "Access-Control-Allow-Origin" not in resp.headers
+
+                    valid_headers = {
+                        "Authorization": "Bearer super-secret-squad-code",
+                        "Origin": "https://wed-farm-timer-website.vercel.app",
+                    }
+                    async with session.get(f"{base_url}/api/farms", headers=valid_headers) as resp:
+                        assert resp.status == 200
+                        assert resp.headers.get("Access-Control-Allow-Origin") == "https://wed-farm-timer-website.vercel.app"
+                        data = await resp.json()
+                        assert len(data["farms"]) == 1
+                        assert data["farms"][0]["farmName"] == "Crew Base"
+
+                    # Set boosters (clamped to 1 max) + bushes + sync timer + harvest
+                    async with session.post(
+                        f"{base_url}/api/farms/{farm['farm_id']}/action",
+                        headers=valid_headers,
+                        json={"action": "set_table_boosters", "tableNumber": 1, "uvLampCount": 3},
+                    ) as resp:
+                        assert resp.status == 200
+                        state = await resp.json()
+                        assert state["tables"][0]["uvLampCount"] == 1
+
+                    # Reject > 6 bushes on one table
+                    async with session.post(
+                        f"{base_url}/api/farms/{farm['farm_id']}/action",
+                        headers=valid_headers,
+                        json={"action": "set_table_bushes", "tableNumber": 1, "uncommonBushCount": 7},
+                    ) as resp:
+                        assert resp.status == 400
+
+                    async with session.post(
+                        f"{base_url}/api/farms/{farm['farm_id']}/action",
+                        headers=valid_headers,
+                        json={"action": "set_table_bushes", "tableNumber": 1, "uncommonBushCount": 6},
+                    ) as resp:
+                        assert resp.status == 200
+                        state = await resp.json()
+                        assert state["tables"][0]["uncommonBushCount"] == 6
+
+                    async with session.post(
+                        f"{base_url}/api/farms/{farm['farm_id']}/action",
+                        headers=valid_headers,
+                        json={"action": "start_table", "tableNumber": 1, "remainingSeconds": 1350},
+                    ) as resp:
+                        assert resp.status == 200
+                        state = await resp.json()
+                        assert state["tables"][0]["isTimerRunning"] is True
+
+                    async with session.post(
+                        f"{base_url}/api/farms/{farm['farm_id']}/action",
+                        headers=valid_headers,
+                        json={"action": "harvest_table", "tableNumber": 1, "actorName": "WebPlayer"},
+                    ) as resp:
+                        assert resp.status == 200
+                        state = await resp.json()
+                        assert state["totalHarvestCount"] == 1
+                        assert state["recentHarvests"][0]["harvestedByName"] == "WebPlayer"
+            finally:
+                if previous_passcode is None:
+                    os.environ.pop("WEB_SYNC_PASSCODE", None)
+                else:
+                    os.environ["WEB_SYNC_PASSCODE"] = previous_passcode
+                if previous_origin is None:
+                    os.environ.pop("ALLOWED_WEB_ORIGIN", None)
+                else:
+                    os.environ["ALLOWED_WEB_ORIGIN"] = previous_origin
+                await runner.cleanup()
+
+    asyncio.run(run_api_checks())
+
+
 if __name__ == "__main__":
     verify_grow_cycle_math()
     verify_profit_math()
     verify_sqlite_per_table_persistence_and_migration()
     verify_help_embeds_views_and_modals()
-    print("All ROB RUN per-table timer, profit, migration, help, modal, and SQLite checks passed.")
+    verify_web_sync_api()
+    print("All ROB RUN per-table timer, profit, migration, help, modal, API, and SQLite checks passed.")
