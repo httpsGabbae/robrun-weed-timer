@@ -1,3 +1,4 @@
+import asyncio
 import os
 import sqlite3
 import time
@@ -10,17 +11,19 @@ from discord.ext import tasks
 from dotenv import load_dotenv
 
 from build_farm_dashboard_and_buttons import (
-    CustomCycleMinutesModal,
-    ProfitSetupModal,
-    SyncRemainingTimeModal,
-    build_booster_settings_buttons,
-    build_booster_settings_embed,
+    CustomTableCycleMinutesModal,
+    RoomNotorietyModal,
+    SyncTableRemainingTimeModal,
+    TableBushesSetupModal,
     build_error_logs_embed,
     build_farm_dashboard_buttons,
     build_farm_dashboard_embed,
     build_farm_help_embed,
     build_ping_target_mention,
     build_ready_ping_buttons,
+    build_table_control_buttons,
+    build_table_control_embed,
+    build_test_alarm_buttons,
     build_wipe_confirmation_buttons,
     parse_minutes_input,
 )
@@ -35,21 +38,28 @@ from calculate_grow_cycle_and_profit_estimates import (
     format_duration_text,
 )
 from manage_farm_timer_sqlite_database import (
+    MAX_TABLES_PER_FARM,
+    add_grow_table_to_farm,
     clear_bot_error_logs,
     create_weed_farm,
+    delete_grow_table,
     delete_weed_farm,
     find_farm_by_id,
     find_farm_by_name,
+    find_table_by_id,
+    find_table_by_number,
     initialize_farm_database,
     list_farms_in_guild,
     list_recent_bot_error_logs,
     list_recent_harvest_entries,
-    list_running_farms,
+    list_running_tables_with_farms,
+    list_tables_for_farm,
     record_bot_error_log,
-    record_farm_harvest_and_restart,
+    record_table_harvest_and_restart,
     reset_farm_stats_for_wipe,
     resolve_database_file_path,
     update_farm_fields,
+    update_table_fields,
 )
 
 
@@ -145,6 +155,24 @@ def resolve_farm_from_command(guild_id, channel_id, user_id, requested_farm_name
     return None
 
 
+def compute_table_cycle_and_average_payout(farm_record, table_record):
+    cycle_seconds = calculate_grow_cycle_seconds(
+        fan_count=table_record["fan_count"],
+        water_pump_count=table_record["water_pump_count"],
+        uv_lamp_count=table_record["uv_lamp_count"],
+        formula_mode=farm_record["formula_mode"],
+        custom_duration_minutes=table_record["custom_duration_minutes"],
+    )
+    profit_estimates = calculate_farm_profit_estimates(
+        uncommon_bush_count=table_record["uncommon_bush_count"],
+        epic_bush_count=table_record["epic_bush_count"],
+        legendary_bush_count=table_record["legendary_bush_count"],
+        notoriety_bonus_percent=farm_record["notoriety_bonus_percent"],
+        cycle_duration_seconds=cycle_seconds,
+    )
+    return cycle_seconds, profit_estimates["average_harvest_dollars"]
+
+
 async def fetch_text_channel(channel_id):
     cached_channel = bot_client.get_channel(channel_id)
     if cached_channel is not None:
@@ -155,7 +183,11 @@ async def fetch_text_channel(channel_id):
         return None
 
 
-async def refresh_farm_dashboard_message(farm_record):
+async def refresh_farm_dashboard_message(farm_id):
+    farm_record = find_farm_by_id(DATABASE_FILE_PATH, farm_id)
+    if farm_record is None:
+        return
+
     dashboard_channel_id = farm_record["dashboard_channel_id"]
     dashboard_message_id = farm_record["dashboard_message_id"]
     if not dashboard_channel_id or not dashboard_message_id:
@@ -165,9 +197,10 @@ async def refresh_farm_dashboard_message(farm_record):
     if dashboard_channel is None:
         return
 
-    recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_record["farm_id"])
-    updated_embed = build_farm_dashboard_embed(farm_record, recent_entries)
-    updated_buttons = build_farm_dashboard_buttons(farm_record)
+    table_records = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+    recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_id)
+    updated_embed = build_farm_dashboard_embed(farm_record, table_records, recent_entries)
+    updated_buttons = build_farm_dashboard_buttons(farm_record, table_records)
 
     try:
         dashboard_message = await dashboard_channel.fetch_message(dashboard_message_id)
@@ -175,29 +208,11 @@ async def refresh_farm_dashboard_message(farm_record):
     except discord.NotFound:
         update_farm_fields(
             DATABASE_FILE_PATH,
-            farm_record["farm_id"],
+            farm_id,
             {"dashboard_channel_id": None, "dashboard_message_id": None},
         )
     except (discord.Forbidden, discord.HTTPException):
         pass
-
-
-def compute_farm_cycle_and_average_payout(farm_record):
-    cycle_seconds = calculate_grow_cycle_seconds(
-        fan_count=farm_record["fan_count"],
-        water_pump_count=farm_record["water_pump_count"],
-        uv_lamp_count=farm_record["uv_lamp_count"],
-        formula_mode=farm_record["formula_mode"],
-        custom_duration_minutes=farm_record["custom_duration_minutes"],
-    )
-    profit_estimates = calculate_farm_profit_estimates(
-        uncommon_bush_count=farm_record["uncommon_bush_count"],
-        epic_bush_count=farm_record["epic_bush_count"],
-        legendary_bush_count=farm_record["legendary_bush_count"],
-        notoriety_bonus_percent=farm_record["notoriety_bonus_percent"],
-        cycle_duration_seconds=cycle_seconds,
-    )
-    return cycle_seconds, profit_estimates["average_harvest_dollars"]
 
 
 async def autocomplete_farm_name(discord_interaction, current_text):
@@ -214,8 +229,12 @@ async def autocomplete_farm_name(discord_interaction, current_text):
     return matching_choices[:25]
 
 
-async def handle_sync_modal_submission(discord_interaction, farm_id, remaining_minutes):
-    farm_record = find_farm_by_id(DATABASE_FILE_PATH, farm_id)
+async def handle_table_sync_modal_submission(discord_interaction, table_id, remaining_minutes):
+    table_record = find_table_by_id(DATABASE_FILE_PATH, table_id)
+    if table_record is None:
+        await discord_interaction.response.send_message("That table no longer exists.", ephemeral=True)
+        return
+    farm_record = find_farm_by_id(DATABASE_FILE_PATH, table_record["farm_id"])
     if farm_record is None:
         await discord_interaction.response.send_message("That farm no longer exists.", ephemeral=True)
         return
@@ -231,9 +250,9 @@ async def handle_sync_modal_submission(discord_interaction, farm_id, remaining_m
     next_ready_unix = current_unix_time + remaining_seconds
     skip_five_minute_warning = 1 if remaining_seconds <= FIVE_MINUTE_WARNING_SECONDS else 0
 
-    updated_farm = update_farm_fields(
+    updated_table = update_table_fields(
         DATABASE_FILE_PATH,
-        farm_id,
+        table_id,
         {
             "is_timer_running": 1,
             "timer_started_at_unix": current_unix_time,
@@ -243,14 +262,19 @@ async def handle_sync_modal_submission(discord_interaction, farm_id, remaining_m
         },
     )
     await discord_interaction.response.send_message(
-        f"⏱️ Synced **{updated_farm['farm_name']}** — ready <t:{next_ready_unix}:R> (at <t:{next_ready_unix}:t>).",
+        f"⏱️ Synced **{farm_record['farm_name']} — Table {updated_table['table_number']}** — "
+        f"ready <t:{next_ready_unix}:R> (at <t:{next_ready_unix}:t>).",
         ephemeral=True,
     )
-    await refresh_farm_dashboard_message(updated_farm)
+    await refresh_farm_dashboard_message(farm_record["farm_id"])
 
 
-async def handle_custom_minutes_modal_submission(discord_interaction, farm_id, custom_minutes):
-    farm_record = find_farm_by_id(DATABASE_FILE_PATH, farm_id)
+async def handle_table_custom_minutes_submission(discord_interaction, table_id, custom_minutes):
+    table_record = find_table_by_id(DATABASE_FILE_PATH, table_id)
+    if table_record is None:
+        await discord_interaction.response.send_message("That table no longer exists.", ephemeral=True)
+        return
+    farm_record = find_farm_by_id(DATABASE_FILE_PATH, table_record["farm_id"])
     if farm_record is None:
         await discord_interaction.response.send_message("That farm no longer exists.", ephemeral=True)
         return
@@ -261,32 +285,68 @@ async def handle_custom_minutes_modal_submission(discord_interaction, farm_id, c
         )
         return
 
-    updated_farm = update_farm_fields(
+    updated_table = update_table_fields(
         DATABASE_FILE_PATH,
-        farm_id,
+        table_id,
         {"custom_duration_minutes": custom_minutes},
     )
     if custom_minutes is None:
-        confirmation_text = f"↩️ Cleared custom duration for **{updated_farm['farm_name']}** — back to booster presets."
-    else:
-        cycle_seconds, _ = compute_farm_cycle_and_average_payout(updated_farm)
         confirmation_text = (
-            f"✏️ Custom cycle for **{updated_farm['farm_name']}** set to "
+            f"↩️ Cleared custom timer for **{farm_record['farm_name']} — Table {updated_table['table_number']}** "
+            "(back to booster presets)."
+        )
+    else:
+        cycle_seconds, _ = compute_table_cycle_and_average_payout(farm_record, updated_table)
+        confirmation_text = (
+            f"✏️ Custom cycle for **{farm_record['farm_name']} — Table {updated_table['table_number']}** set to "
             f"`{format_duration_text(cycle_seconds)}` (applies on next Start or Harvest)."
         )
 
     await discord_interaction.response.send_message(confirmation_text, ephemeral=True)
-    await refresh_farm_dashboard_message(updated_farm)
+    await refresh_farm_dashboard_message(farm_record["farm_id"])
 
 
-async def handle_profit_modal_submission(
+async def handle_table_bushes_submission(
     discord_interaction,
-    farm_id,
+    table_id,
     uncommon_count,
     epic_count,
     legendary_count,
-    notoriety_bonus,
 ):
+    table_record = find_table_by_id(DATABASE_FILE_PATH, table_id)
+    if table_record is None:
+        await discord_interaction.response.send_message("That table no longer exists.", ephemeral=True)
+        return
+    farm_record = find_farm_by_id(DATABASE_FILE_PATH, table_record["farm_id"])
+    if farm_record is None:
+        await discord_interaction.response.send_message("That farm no longer exists.", ephemeral=True)
+        return
+    if not can_user_control_farm(discord_interaction, farm_record):
+        await discord_interaction.response.send_message(
+            "Only this personal farm's owner (or an admin) can edit it.",
+            ephemeral=True,
+        )
+        return
+
+    updated_table = update_table_fields(
+        DATABASE_FILE_PATH,
+        table_id,
+        {
+            "uncommon_bush_count": uncommon_count,
+            "epic_bush_count": epic_count,
+            "legendary_bush_count": legendary_count,
+        },
+    )
+    _, average_payout = compute_table_cycle_and_average_payout(farm_record, updated_table)
+    await discord_interaction.response.send_message(
+        f"💰 Updated **Table {updated_table['table_number']}** bushes "
+        f"({uncommon_count} Green, {epic_count} Purple, {legendary_count} Gold — avg **${average_payout:,}** per harvest).",
+        ephemeral=True,
+    )
+    await refresh_farm_dashboard_message(farm_record["farm_id"])
+
+
+async def handle_room_notoriety_submission(discord_interaction, farm_id, notoriety_bonus):
     farm_record = find_farm_by_id(DATABASE_FILE_PATH, farm_id)
     if farm_record is None:
         await discord_interaction.response.send_message("That farm no longer exists.", ephemeral=True)
@@ -301,31 +361,27 @@ async def handle_profit_modal_submission(
     updated_farm = update_farm_fields(
         DATABASE_FILE_PATH,
         farm_id,
-        {
-            "uncommon_bush_count": uncommon_count,
-            "epic_bush_count": epic_count,
-            "legendary_bush_count": legendary_count,
-            "notoriety_bonus_percent": notoriety_bonus,
-        },
+        {"notoriety_bonus_percent": notoriety_bonus},
     )
-    _, average_payout = compute_farm_cycle_and_average_payout(updated_farm)
     await discord_interaction.response.send_message(
-        f"💰 Updated profit setup for **{updated_farm['farm_name']}** (avg **${average_payout:,}** per harvest).",
+        f"⭐ Updated Notoriety Bonus for **{updated_farm['farm_name']}** to `+{notoriety_bonus:g}%`.",
         ephemeral=True,
     )
-    await refresh_farm_dashboard_message(updated_farm)
+    await refresh_farm_dashboard_message(farm_id)
 
 
-@slash_command_tree.command(name="farm-create", description="Create a new ROB RUN weed farm timer and post its dashboard.")
+@slash_command_tree.command(name="farm-create", description="Create a new ROB RUN Grow Room with 1–6 tables and post its dashboard.")
 @app_commands.describe(
-    farm_name="Short unique name for this farm (e.g., Crew Base, Doru Room)",
+    farm_name="Short unique name for this Grow Room (e.g., Crew Base, Doru Room)",
     farm_mode="Personal (only you control & get pinged) or Crew (squad shares controls)",
+    table_count="How many Grow Tables to start with (1 to 6, you can add/remove anytime)",
     ping_role="Optional @role to ping on alerts for a shared Crew farm",
 )
 async def slash_farm_create(
     discord_interaction: discord.Interaction,
     farm_name: str,
     farm_mode: Literal["personal", "crew"] = "personal",
+    table_count: app_commands.Range[int, 1, 6] = 1,
     ping_role: Optional[discord.Role] = None,
 ):
     if discord_interaction.guild_id is None or discord_interaction.channel_id is None:
@@ -348,6 +404,7 @@ async def slash_farm_create(
             farm_mode=farm_mode,
             owner_user_id=discord_interaction.user.id,
             ping_role_id=ping_role_id,
+            initial_table_count=table_count,
         )
     except sqlite3.IntegrityError:
         await discord_interaction.response.send_message(
@@ -356,8 +413,9 @@ async def slash_farm_create(
         )
         return
 
-    dashboard_embed = build_farm_dashboard_embed(created_farm, [])
-    dashboard_buttons = build_farm_dashboard_buttons(created_farm)
+    table_records = list_tables_for_farm(DATABASE_FILE_PATH, created_farm["farm_id"])
+    dashboard_embed = build_farm_dashboard_embed(created_farm, table_records, [])
+    dashboard_buttons = build_farm_dashboard_buttons(created_farm, table_records)
     await discord_interaction.response.send_message(embed=dashboard_embed, view=dashboard_buttons)
     sent_message = await discord_interaction.original_response()
 
@@ -396,9 +454,10 @@ async def slash_farm_dashboard(
         )
         return
 
+    table_records = list_tables_for_farm(DATABASE_FILE_PATH, farm_record["farm_id"])
     recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_record["farm_id"])
-    dashboard_embed = build_farm_dashboard_embed(farm_record, recent_entries)
-    dashboard_buttons = build_farm_dashboard_buttons(farm_record)
+    dashboard_embed = build_farm_dashboard_embed(farm_record, table_records, recent_entries)
+    dashboard_buttons = build_farm_dashboard_buttons(farm_record, table_records)
     await discord_interaction.response.send_message(embed=dashboard_embed, view=dashboard_buttons)
     sent_message = await discord_interaction.original_response()
 
@@ -413,10 +472,12 @@ async def slash_farm_dashboard(
     )
 
 
-@slash_command_tree.command(name="farm-start", description="Start (or restart) a farm countdown without logging a harvest.")
+@slash_command_tree.command(name="farm-start", description="Start one table or all tables without logging a harvest.")
 @app_commands.autocomplete(farm_name=autocomplete_farm_name)
+@app_commands.describe(table_number="Optional table number (1–6); leave blank to start all tables")
 async def slash_farm_start(
     discord_interaction: discord.Interaction,
+    table_number: Optional[app_commands.Range[int, 1, 6]] = None,
     farm_name: Optional[str] = None,
 ):
     farm_record = resolve_farm_from_command(
@@ -432,33 +493,51 @@ async def slash_farm_start(
         await discord_interaction.response.send_message("Only this personal farm's owner (or an admin) can control it.", ephemeral=True)
         return
 
-    cycle_seconds, _ = compute_farm_cycle_and_average_payout(farm_record)
     current_unix_time = int(time.time())
-    next_ready_unix = current_unix_time + cycle_seconds
-    skip_five_minute_warning = 1 if cycle_seconds <= FIVE_MINUTE_WARNING_SECONDS else 0
+    if table_number is not None:
+        target_table = find_table_by_number(DATABASE_FILE_PATH, farm_record["farm_id"], table_number)
+        if target_table is None:
+            await discord_interaction.response.send_message(f"Table {table_number} does not exist on **{farm_record['farm_name']}**.", ephemeral=True)
+            return
+        tables_to_start = [target_table]
+    else:
+        all_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_record["farm_id"])
+        stopped_tables = [table for table in all_tables if not table["is_timer_running"]]
+        tables_to_start = stopped_tables if stopped_tables else all_tables
 
-    updated_farm = update_farm_fields(
-        DATABASE_FILE_PATH,
-        farm_record["farm_id"],
-        {
-            "is_timer_running": 1,
-            "timer_started_at_unix": current_unix_time,
-            "timer_ready_at_unix": next_ready_unix,
-            "five_minute_warning_sent": skip_five_minute_warning,
-            "ready_alert_sent": 0,
-        },
-    )
+    started_summaries = []
+    for table_record in tables_to_start:
+        cycle_seconds, _ = compute_table_cycle_and_average_payout(farm_record, table_record)
+        next_ready_unix = current_unix_time + cycle_seconds
+        skip_five_minute_warning = 1 if cycle_seconds <= FIVE_MINUTE_WARNING_SECONDS else 0
+        update_table_fields(
+            DATABASE_FILE_PATH,
+            table_record["table_id"],
+            {
+                "is_timer_running": 1,
+                "timer_started_at_unix": current_unix_time,
+                "timer_ready_at_unix": next_ready_unix,
+                "five_minute_warning_sent": skip_five_minute_warning,
+                "ready_alert_sent": 0,
+            },
+        )
+        started_summaries.append(
+            f"Table {table_record['table_number']} (`{format_duration_text(cycle_seconds)}`, ready <t:{next_ready_unix}:R>)"
+        )
+
     await discord_interaction.response.send_message(
-        f"▶️ Started **{updated_farm['farm_name']}** (`{format_duration_text(cycle_seconds)}`) — ready <t:{next_ready_unix}:R> (at <t:{next_ready_unix}:t>).",
+        f"▶️ Started **{farm_record['farm_name']}**: " + ", ".join(started_summaries),
         ephemeral=True,
     )
-    await refresh_farm_dashboard_message(updated_farm)
+    await refresh_farm_dashboard_message(farm_record["farm_id"])
 
 
-@slash_command_tree.command(name="farm-harvest", description="Log a harvest and immediately restart the grow countdown.")
+@slash_command_tree.command(name="farm-harvest", description="Log a harvest and restart one table or all ready tables.")
 @app_commands.autocomplete(farm_name=autocomplete_farm_name)
+@app_commands.describe(table_number="Optional table number (1–6); leave blank to harvest ready tables (or all if none ready)")
 async def slash_farm_harvest(
     discord_interaction: discord.Interaction,
+    table_number: Optional[app_commands.Range[int, 1, 6]] = None,
     farm_name: Optional[str] = None,
 ):
     farm_record = resolve_farm_from_command(
@@ -474,30 +553,50 @@ async def slash_farm_harvest(
         await discord_interaction.response.send_message("Only this personal farm's owner (or an admin) can control it.", ephemeral=True)
         return
 
-    cycle_seconds, average_payout = compute_farm_cycle_and_average_payout(farm_record)
     current_unix_time = int(time.time())
-    next_ready_unix = current_unix_time + cycle_seconds
+    if table_number is not None:
+        target_table = find_table_by_number(DATABASE_FILE_PATH, farm_record["farm_id"], table_number)
+        if target_table is None:
+            await discord_interaction.response.send_message(f"Table {table_number} does not exist on **{farm_record['farm_name']}**.", ephemeral=True)
+            return
+        tables_to_harvest = [target_table]
+    else:
+        all_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_record["farm_id"])
+        ready_tables = [
+            table for table in all_tables
+            if table["is_timer_running"] and table["timer_ready_at_unix"] and current_unix_time >= table["timer_ready_at_unix"]
+        ]
+        tables_to_harvest = ready_tables if ready_tables else all_tables
 
-    updated_farm = record_farm_harvest_and_restart(
-        database_file_path=DATABASE_FILE_PATH,
-        farm_id=farm_record["farm_id"],
-        harvested_by_user_id=discord_interaction.user.id,
-        harvested_by_name=discord_interaction.user.display_name,
-        current_unix_time=current_unix_time,
-        next_ready_unix_time=next_ready_unix,
-        estimated_payout=average_payout,
-    )
+    harvest_notes = []
+    for table_record in tables_to_harvest:
+        cycle_seconds, average_payout = compute_table_cycle_and_average_payout(farm_record, table_record)
+        next_ready_unix = current_unix_time + cycle_seconds
+        record_table_harvest_and_restart(
+            database_file_path=DATABASE_FILE_PATH,
+            farm_id=farm_record["farm_id"],
+            table_id=table_record["table_id"],
+            table_number=table_record["table_number"],
+            harvested_by_user_id=discord_interaction.user.id,
+            harvested_by_name=discord_interaction.user.display_name,
+            current_unix_time=current_unix_time,
+            next_ready_unix_time=next_ready_unix,
+            estimated_payout=average_payout,
+        )
+        harvest_notes.append(f"Table {table_record['table_number']} (next <t:{next_ready_unix}:R>)")
+
     await discord_interaction.response.send_message(
-        f"🌿 Logged harvest #{updated_farm['total_harvest_count']} for **{updated_farm['farm_name']}**! "
-        f"Next harvest <t:{next_ready_unix}:R> (at <t:{next_ready_unix}:t>).",
+        f"🌿 Logged harvest for **{farm_record['farm_name']}**: " + ", ".join(harvest_notes),
     )
-    await refresh_farm_dashboard_message(updated_farm)
+    await refresh_farm_dashboard_message(farm_record["farm_id"])
 
 
-@slash_command_tree.command(name="farm-stop", description="Stop/pause a farm's active countdown.")
+@slash_command_tree.command(name="farm-stop", description="Stop/pause one table or all tables.")
 @app_commands.autocomplete(farm_name=autocomplete_farm_name)
+@app_commands.describe(table_number="Optional table number (1–6); leave blank to stop all tables")
 async def slash_farm_stop(
     discord_interaction: discord.Interaction,
+    table_number: Optional[app_commands.Range[int, 1, 6]] = None,
     farm_name: Optional[str] = None,
 ):
     farm_record = resolve_farm_from_command(
@@ -513,27 +612,44 @@ async def slash_farm_stop(
         await discord_interaction.response.send_message("Only this personal farm's owner (or an admin) can control it.", ephemeral=True)
         return
 
-    updated_farm = update_farm_fields(
-        DATABASE_FILE_PATH,
-        farm_record["farm_id"],
-        {
-            "is_timer_running": 0,
-            "timer_started_at_unix": None,
-            "timer_ready_at_unix": None,
-            "five_minute_warning_sent": 0,
-            "ready_alert_sent": 0,
-        },
-    )
-    await discord_interaction.response.send_message(f"⏸️ Stopped timer for **{updated_farm['farm_name']}**.", ephemeral=True)
-    await refresh_farm_dashboard_message(updated_farm)
+    if table_number is not None:
+        target_table = find_table_by_number(DATABASE_FILE_PATH, farm_record["farm_id"], table_number)
+        if target_table is None:
+            await discord_interaction.response.send_message(f"Table {table_number} does not exist.", ephemeral=True)
+            return
+        tables_to_stop = [target_table]
+        label_text = f"**{farm_record['farm_name']} — Table {table_number}**"
+    else:
+        tables_to_stop = list_tables_for_farm(DATABASE_FILE_PATH, farm_record["farm_id"])
+        label_text = f"all tables on **{farm_record['farm_name']}**"
+
+    for table_record in tables_to_stop:
+        update_table_fields(
+            DATABASE_FILE_PATH,
+            table_record["table_id"],
+            {
+                "is_timer_running": 0,
+                "timer_started_at_unix": None,
+                "timer_ready_at_unix": None,
+                "five_minute_warning_sent": 0,
+                "ready_alert_sent": 0,
+            },
+        )
+
+    await discord_interaction.response.send_message(f"⏸️ Stopped {label_text}.", ephemeral=True)
+    await refresh_farm_dashboard_message(farm_record["farm_id"])
 
 
-@slash_command_tree.command(name="farm-sync", description="Sync an in-progress farm timer by entering exact time remaining.")
+@slash_command_tree.command(name="farm-sync", description="Sync an in-progress table timer by entering exact time remaining.")
 @app_commands.autocomplete(farm_name=autocomplete_farm_name)
-@app_commands.describe(time_remaining="Minutes remaining (e.g., 14, 14.5, or 14:30)")
+@app_commands.describe(
+    time_remaining="Minutes remaining (e.g., 14, 14.5, or 14:30)",
+    table_number="Which table to sync (1–6, defaults to Table 1)",
+)
 async def slash_farm_sync(
     discord_interaction: discord.Interaction,
     time_remaining: str,
+    table_number: app_commands.Range[int, 1, 6] = 1,
     farm_name: Optional[str] = None,
 ):
     farm_record = resolve_farm_from_command(
@@ -544,6 +660,11 @@ async def slash_farm_sync(
     )
     if farm_record is None:
         await discord_interaction.response.send_message("Farm not found.", ephemeral=True)
+        return
+
+    target_table = find_table_by_number(DATABASE_FILE_PATH, farm_record["farm_id"], table_number)
+    if target_table is None:
+        await discord_interaction.response.send_message(f"Table {table_number} does not exist on **{farm_record['farm_name']}**.", ephemeral=True)
         return
 
     try:
@@ -556,10 +677,10 @@ async def slash_farm_sync(
         await discord_interaction.response.send_message("Time remaining cannot exceed 1440 minutes (24 hours).", ephemeral=True)
         return
 
-    await handle_sync_modal_submission(discord_interaction, farm_record["farm_id"], parsed_minutes)
+    await handle_table_sync_modal_submission(discord_interaction, target_table["table_id"], parsed_minutes)
 
 
-@slash_command_tree.command(name="farm-stats", description="View all farms in this server or detailed harvest history for one farm.")
+@slash_command_tree.command(name="farm-stats", description="View all farms in this server or detailed table status for one farm.")
 @app_commands.autocomplete(farm_name=autocomplete_farm_name)
 async def slash_farm_stats(
     discord_interaction: discord.Interaction,
@@ -573,8 +694,9 @@ async def slash_farm_stats(
         if farm_record is None:
             await discord_interaction.response.send_message("Farm not found.", ephemeral=True)
             return
+        table_records = list_tables_for_farm(DATABASE_FILE_PATH, farm_record["farm_id"])
         recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_record["farm_id"], entry_limit=10)
-        stats_embed = build_farm_dashboard_embed(farm_record, recent_entries)
+        stats_embed = build_farm_dashboard_embed(farm_record, table_records, recent_entries)
         await discord_interaction.response.send_message(embed=stats_embed, ephemeral=True)
         return
 
@@ -586,14 +708,23 @@ async def slash_farm_stats(
     now_unix = int(time.time())
     summary_lines = []
     for farm_record in guild_farms:
-        if farm_record["is_timer_running"] and farm_record["timer_ready_at_unix"]:
-            ready_unix = farm_record["timer_ready_at_unix"]
-            if now_unix >= ready_unix:
-                status_text = f"🟢 READY (<t:{ready_unix}:R>)"
-            else:
-                status_text = f"⏳ Ready <t:{ready_unix}:R>"
+        farm_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_record["farm_id"])
+        ready_tables = [
+            table for table in farm_tables
+            if table["is_timer_running"] and table["timer_ready_at_unix"] and now_unix >= table["timer_ready_at_unix"]
+        ]
+        growing_tables = [
+            table for table in farm_tables
+            if table["is_timer_running"] and table["timer_ready_at_unix"] and now_unix < table["timer_ready_at_unix"]
+        ]
+        if ready_tables:
+            status_text = f"🟢 {len(ready_tables)}/{len(farm_tables)} READY"
+        elif growing_tables:
+            soonest_ready = min(table["timer_ready_at_unix"] for table in growing_tables)
+            status_text = f"⏳ Next ready <t:{soonest_ready}:R> ({len(growing_tables)}/{len(farm_tables)} growing)"
         else:
-            status_text = "⏸️ Stopped"
+            status_text = f"⏸️ Stopped ({len(farm_tables)} tables)"
+
         summary_lines.append(
             f"**{farm_record['farm_name']}** ({farm_record['farm_mode']}) — {status_text} | "
             f"`{farm_record['total_harvest_count']}` harvests (~${farm_record['estimated_cumulative_earnings']:,})"
@@ -611,7 +742,7 @@ async def slash_farm_stats(
     await discord_interaction.response.send_message(embed=overview_embed, ephemeral=True)
 
 
-@slash_command_tree.command(name="farm-wipe", description="Reset a farm's harvest log & stop its timer after a server wipe.")
+@slash_command_tree.command(name="farm-wipe", description="Reset a farm's harvest log & stop all tables after a server wipe.")
 @app_commands.autocomplete(farm_name=autocomplete_farm_name)
 async def slash_farm_wipe(
     discord_interaction: discord.Interaction,
@@ -631,7 +762,7 @@ async def slash_farm_wipe(
         return
 
     await discord_interaction.response.send_message(
-        f"Confirm wipe reset for **{farm_record['farm_name']}**? This clears its harvest log and stops the timer (your boosters & bush setup stay saved).",
+        f"Confirm wipe reset for **{farm_record['farm_name']}**? This clears harvest history and stops all tables (your tables, boosters, and bushes stay saved).",
         view=build_wipe_confirmation_buttons(farm_record["farm_id"]),
         ephemeral=True,
     )
@@ -691,6 +822,59 @@ async def slash_farm_errors(
     )
 
 
+async def deliver_delayed_test_alarm(channel_id, delay_seconds, ping_mention, triggered_by_mention):
+    try:
+        await asyncio.sleep(delay_seconds)
+        target_channel = await fetch_text_channel(channel_id)
+        if target_channel is None:
+            capture_and_store_bot_error(
+                "test_alarm",
+                RuntimeError(f"Could not access channel {channel_id} for test alarm."),
+            )
+            return
+
+        await target_channel.send(
+            content=(
+                f"🧪 **[TEST ALARM]** 🌿 {ping_mention} Harvest notification test succeeded!\n"
+                f"Triggered by {triggered_by_mention} ({delay_seconds}s test delay — no real farm timers or stats were changed)."
+            ),
+            view=build_test_alarm_buttons(),
+        )
+    except Exception as test_error:
+        capture_and_store_bot_error("test_alarm", test_error)
+
+
+@slash_command_tree.command(name="test-alarm", description="Test Discord harvest notifications in this channel after a short delay.")
+@app_commands.describe(
+    delay_seconds="Seconds to wait before firing the test ping (5 to 60, default 10)",
+    ping_role="Optional @role to test pinging (defaults to pinging you)",
+)
+async def slash_test_alarm(
+    discord_interaction: discord.Interaction,
+    delay_seconds: app_commands.Range[int, 5, 60] = 10,
+    ping_role: Optional[discord.Role] = None,
+):
+    if discord_interaction.guild_id is None or discord_interaction.channel_id is None:
+        await discord_interaction.response.send_message("Run this command inside a server text channel.", ephemeral=True)
+        return
+
+    ping_mention = ping_role.mention if ping_role is not None else discord_interaction.user.mention
+    fire_at_unix = int(time.time()) + delay_seconds
+
+    await discord_interaction.response.send_message(
+        f"🧪 Test alarm armed! A real ping for {ping_mention} will fire in this channel **<t:{fire_at_unix}:R>** (`{delay_seconds}s`).",
+        ephemeral=True,
+    )
+    asyncio.create_task(
+        deliver_delayed_test_alarm(
+            channel_id=discord_interaction.channel_id,
+            delay_seconds=delay_seconds,
+            ping_mention=ping_mention,
+            triggered_by_mention=discord_interaction.user.mention,
+        )
+    )
+
+
 @slash_command_tree.error
 async def handle_slash_command_error(discord_interaction: discord.Interaction, error_details: app_commands.AppCommandError):
     command_name = discord_interaction.command.name if discord_interaction.command else "unknown"
@@ -704,18 +888,27 @@ async def on_interaction(discord_interaction: discord.Interaction):
         return
 
     interaction_data = discord_interaction.data or {}
-    button_custom_id = interaction_data.get("custom_id", "")
-    if not button_custom_id.startswith("robrun_") or ":" not in button_custom_id:
+    component_custom_id = interaction_data.get("custom_id", "")
+    if not component_custom_id.startswith("robrun_") or ":" not in component_custom_id:
         return
 
-    action_name, farm_id_text = button_custom_id.split(":", 1)
+    action_name, target_id_text = component_custom_id.split(":", 1)
     try:
-        await process_farm_button_interaction(discord_interaction, action_name, farm_id_text)
+        if action_name == "robrun_dismiss_test_alarm":
+            await discord_interaction.response.edit_message(
+                content=f"✅ Test alarm confirmed by {discord_interaction.user.mention}.",
+                view=None,
+            )
+            return
+        if action_name.startswith("robrun_table_"):
+            await process_table_button_interaction(discord_interaction, action_name, target_id_text)
+        else:
+            await process_room_component_interaction(discord_interaction, action_name, target_id_text, interaction_data)
     except Exception as error_details:
-        await send_interaction_error_reply(discord_interaction, f"button:{action_name}", error_details)
+        await send_interaction_error_reply(discord_interaction, f"component:{action_name}", error_details)
 
 
-async def process_farm_button_interaction(discord_interaction, action_name, farm_id_text):
+async def process_room_component_interaction(discord_interaction, action_name, farm_id_text, interaction_data):
     try:
         farm_id = int(farm_id_text)
     except ValueError:
@@ -740,86 +933,133 @@ async def process_farm_button_interaction(discord_interaction, action_name, farm
         )
         return
 
-    if action_name in ("robrun_harvest", "robrun_harvest_from_ping"):
-        cycle_seconds, average_payout = compute_farm_cycle_and_average_payout(farm_record)
-        current_unix_time = int(time.time())
-        next_ready_unix = current_unix_time + cycle_seconds
-
-        updated_farm = record_farm_harvest_and_restart(
-            database_file_path=DATABASE_FILE_PATH,
-            farm_id=farm_id,
-            harvested_by_user_id=discord_interaction.user.id,
-            harvested_by_name=discord_interaction.user.display_name,
-            current_unix_time=current_unix_time,
-            next_ready_unix_time=next_ready_unix,
-            estimated_payout=average_payout,
+    if action_name == "robrun_select_table":
+        selected_values = interaction_data.get("values", [])
+        if not selected_values:
+            return
+        selected_table_id = int(selected_values[0])
+        selected_table = find_table_by_id(DATABASE_FILE_PATH, selected_table_id)
+        if selected_table is None or selected_table["farm_id"] != farm_id:
+            await discord_interaction.response.send_message("That table no longer exists.", ephemeral=True)
+            return
+        all_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+        await discord_interaction.response.send_message(
+            embed=build_table_control_embed(farm_record, selected_table),
+            view=build_table_control_buttons(selected_table, len(all_tables)),
+            ephemeral=True,
         )
-
-        if action_name == "robrun_harvest_from_ping":
-            await discord_interaction.response.edit_message(
-                content=(
-                    f"✅ **{updated_farm['farm_name']}** harvested by {discord_interaction.user.mention} "
-                    f"(harvest #{updated_farm['total_harvest_count']}) — next ready <t:{next_ready_unix}:R> (at <t:{next_ready_unix}:t>)."
-                ),
-                view=None,
-            )
-            await refresh_farm_dashboard_message(updated_farm)
-        else:
-            recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_id)
-            await discord_interaction.response.edit_message(
-                embed=build_farm_dashboard_embed(updated_farm, recent_entries),
-                view=build_farm_dashboard_buttons(updated_farm),
-            )
         return
 
-    if action_name == "robrun_start":
-        cycle_seconds, _ = compute_farm_cycle_and_average_payout(farm_record)
+    if action_name == "robrun_harvest_all":
         current_unix_time = int(time.time())
-        next_ready_unix = current_unix_time + cycle_seconds
-        skip_five_minute_warning = 1 if cycle_seconds <= FIVE_MINUTE_WARNING_SECONDS else 0
+        all_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+        ready_tables = [
+            table for table in all_tables
+            if table["is_timer_running"] and table["timer_ready_at_unix"] and current_unix_time >= table["timer_ready_at_unix"]
+        ]
+        tables_to_harvest = ready_tables if ready_tables else all_tables
+        for table_record in tables_to_harvest:
+            cycle_seconds, average_payout = compute_table_cycle_and_average_payout(farm_record, table_record)
+            record_table_harvest_and_restart(
+                database_file_path=DATABASE_FILE_PATH,
+                farm_id=farm_id,
+                table_id=table_record["table_id"],
+                table_number=table_record["table_number"],
+                harvested_by_user_id=discord_interaction.user.id,
+                harvested_by_name=discord_interaction.user.display_name,
+                current_unix_time=current_unix_time,
+                next_ready_unix_time=current_unix_time + cycle_seconds,
+                estimated_payout=average_payout,
+            )
 
-        updated_farm = update_farm_fields(
-            DATABASE_FILE_PATH,
-            farm_id,
-            {
-                "is_timer_running": 1,
-                "timer_started_at_unix": current_unix_time,
-                "timer_ready_at_unix": next_ready_unix,
-                "five_minute_warning_sent": skip_five_minute_warning,
-                "ready_alert_sent": 0,
-            },
-        )
+        updated_farm = find_farm_by_id(DATABASE_FILE_PATH, farm_id)
+        updated_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
         recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_id)
         await discord_interaction.response.edit_message(
-            embed=build_farm_dashboard_embed(updated_farm, recent_entries),
-            view=build_farm_dashboard_buttons(updated_farm),
+            embed=build_farm_dashboard_embed(updated_farm, updated_tables, recent_entries),
+            view=build_farm_dashboard_buttons(updated_farm, updated_tables),
         )
         return
 
-    if action_name in ("robrun_stop", "robrun_stop_from_ping"):
-        updated_farm = update_farm_fields(
-            DATABASE_FILE_PATH,
-            farm_id,
-            {
-                "is_timer_running": 0,
-                "timer_started_at_unix": None,
-                "timer_ready_at_unix": None,
-                "five_minute_warning_sent": 0,
-                "ready_alert_sent": 0,
-            },
+    if action_name == "robrun_start_all":
+        current_unix_time = int(time.time())
+        all_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+        stopped_tables = [table for table in all_tables if not table["is_timer_running"]]
+        tables_to_start = stopped_tables if stopped_tables else all_tables
+        for table_record in tables_to_start:
+            cycle_seconds, _ = compute_table_cycle_and_average_payout(farm_record, table_record)
+            next_ready_unix = current_unix_time + cycle_seconds
+            skip_five_minute_warning = 1 if cycle_seconds <= FIVE_MINUTE_WARNING_SECONDS else 0
+            update_table_fields(
+                DATABASE_FILE_PATH,
+                table_record["table_id"],
+                {
+                    "is_timer_running": 1,
+                    "timer_started_at_unix": current_unix_time,
+                    "timer_ready_at_unix": next_ready_unix,
+                    "five_minute_warning_sent": skip_five_minute_warning,
+                    "ready_alert_sent": 0,
+                },
+            )
+        updated_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+        recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_id)
+        await discord_interaction.response.edit_message(
+            embed=build_farm_dashboard_embed(farm_record, updated_tables, recent_entries),
+            view=build_farm_dashboard_buttons(farm_record, updated_tables),
         )
-        if action_name == "robrun_stop_from_ping":
-            await discord_interaction.response.edit_message(
-                content=f"⏸️ **{updated_farm['farm_name']}** timer stopped by {discord_interaction.user.mention}.",
-                view=None,
+        return
+
+    if action_name == "robrun_stop_all":
+        all_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+        for table_record in all_tables:
+            update_table_fields(
+                DATABASE_FILE_PATH,
+                table_record["table_id"],
+                {
+                    "is_timer_running": 0,
+                    "timer_started_at_unix": None,
+                    "timer_ready_at_unix": None,
+                    "five_minute_warning_sent": 0,
+                    "ready_alert_sent": 0,
+                },
             )
-            await refresh_farm_dashboard_message(updated_farm)
-        else:
-            recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_id)
-            await discord_interaction.response.edit_message(
-                embed=build_farm_dashboard_embed(updated_farm, recent_entries),
-                view=build_farm_dashboard_buttons(updated_farm),
+        updated_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+        recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_id)
+        await discord_interaction.response.edit_message(
+            embed=build_farm_dashboard_embed(farm_record, updated_tables, recent_entries),
+            view=build_farm_dashboard_buttons(farm_record, updated_tables),
+        )
+        return
+
+    if action_name == "robrun_add_table":
+        added_table = add_grow_table_to_farm(DATABASE_FILE_PATH, farm_id)
+        if added_table is None:
+            await discord_interaction.response.send_message(
+                f"Maximum of {MAX_TABLES_PER_FARM} Grow Tables reached for this room.",
+                ephemeral=True,
             )
+            return
+        updated_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+        recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_id)
+        await discord_interaction.response.edit_message(
+            embed=build_farm_dashboard_embed(farm_record, updated_tables, recent_entries),
+            view=build_farm_dashboard_buttons(farm_record, updated_tables),
+        )
+        return
+
+    if action_name == "robrun_toggle_formula":
+        next_formula = (
+            FORMULA_TIME_REDUCTION
+            if farm_record["formula_mode"] == FORMULA_SPEED_MULTIPLIER
+            else FORMULA_SPEED_MULTIPLIER
+        )
+        updated_farm = update_farm_fields(DATABASE_FILE_PATH, farm_id, {"formula_mode": next_formula})
+        table_records = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+        recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_id)
+        await discord_interaction.response.edit_message(
+            embed=build_farm_dashboard_embed(updated_farm, table_records, recent_entries),
+            view=build_farm_dashboard_buttons(updated_farm, table_records),
+        )
         return
 
     if action_name == "robrun_toggle_warning":
@@ -829,94 +1069,19 @@ async def process_farm_button_interaction(discord_interaction, action_name, farm
             farm_id,
             {"warning_five_minutes_enabled": new_warning_value},
         )
+        table_records = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
         recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_id)
         await discord_interaction.response.edit_message(
-            embed=build_farm_dashboard_embed(updated_farm, recent_entries),
-            view=build_farm_dashboard_buttons(updated_farm),
+            embed=build_farm_dashboard_embed(updated_farm, table_records, recent_entries),
+            view=build_farm_dashboard_buttons(updated_farm, table_records),
         )
         return
 
-    if action_name == "robrun_open_sync":
+    if action_name == "robrun_open_notoriety":
         await discord_interaction.response.send_modal(
-            SyncRemainingTimeModal(
-                farm_id,
-                farm_record["farm_name"],
-                handle_sync_modal_submission,
-                on_error_handler=send_interaction_error_reply,
-            )
-        )
-        return
-
-    if action_name == "robrun_open_profit":
-        await discord_interaction.response.send_modal(
-            ProfitSetupModal(
+            RoomNotorietyModal(
                 farm_record,
-                handle_profit_modal_submission,
-                on_error_handler=send_interaction_error_reply,
-            )
-        )
-        return
-
-    if action_name == "robrun_open_boosters":
-        await discord_interaction.response.send_message(
-            embed=build_booster_settings_embed(farm_record),
-            view=build_booster_settings_buttons(farm_record),
-            ephemeral=True,
-        )
-        return
-
-    if action_name in (
-        "robrun_toggle_fan",
-        "robrun_toggle_pump",
-        "robrun_toggle_uv",
-        "robrun_toggle_formula",
-        "robrun_reset_boosters",
-        "robrun_clear_custom_minutes",
-    ):
-        fields_to_update = {}
-        if action_name == "robrun_toggle_fan":
-            next_fan_count = (clamp_booster_count(farm_record["fan_count"]) + 1) % (MAX_BOOSTERS_PER_TYPE + 1)
-            fields_to_update["fan_count"] = next_fan_count
-            fields_to_update["custom_duration_minutes"] = None
-        elif action_name == "robrun_toggle_pump":
-            next_pump_count = (clamp_booster_count(farm_record["water_pump_count"]) + 1) % (MAX_BOOSTERS_PER_TYPE + 1)
-            fields_to_update["water_pump_count"] = next_pump_count
-            fields_to_update["custom_duration_minutes"] = None
-        elif action_name == "robrun_toggle_uv":
-            next_uv_count = (clamp_booster_count(farm_record["uv_lamp_count"]) + 1) % (MAX_BOOSTERS_PER_TYPE + 1)
-            fields_to_update["uv_lamp_count"] = next_uv_count
-            fields_to_update["custom_duration_minutes"] = None
-        elif action_name == "robrun_reset_boosters":
-            fields_to_update["fan_count"] = 0
-            fields_to_update["water_pump_count"] = 0
-            fields_to_update["uv_lamp_count"] = 0
-            fields_to_update["custom_duration_minutes"] = None
-        elif action_name == "robrun_toggle_formula":
-            next_formula = (
-                FORMULA_TIME_REDUCTION
-                if farm_record["formula_mode"] == FORMULA_SPEED_MULTIPLIER
-                else FORMULA_SPEED_MULTIPLIER
-            )
-            fields_to_update["formula_mode"] = next_formula
-            fields_to_update["custom_duration_minutes"] = None
-        elif action_name == "robrun_clear_custom_minutes":
-            fields_to_update["custom_duration_minutes"] = None
-
-        updated_farm = update_farm_fields(DATABASE_FILE_PATH, farm_id, fields_to_update)
-        await discord_interaction.response.edit_message(
-            embed=build_booster_settings_embed(updated_farm),
-            view=build_booster_settings_buttons(updated_farm),
-        )
-        await refresh_farm_dashboard_message(updated_farm)
-        return
-
-    if action_name == "robrun_open_custom_minutes":
-        await discord_interaction.response.send_modal(
-            CustomCycleMinutesModal(
-                farm_id,
-                farm_record["farm_name"],
-                farm_record["custom_duration_minutes"],
-                handle_custom_minutes_modal_submission,
+                handle_room_notoriety_submission,
                 on_error_handler=send_interaction_error_reply,
             )
         )
@@ -924,7 +1089,7 @@ async def process_farm_button_interaction(discord_interaction, action_name, farm
 
     if action_name == "robrun_wipe_prompt":
         await discord_interaction.response.send_message(
-            f"Confirm wipe reset for **{farm_record['farm_name']}**? This clears harvest history and stops the timer (boosters & bush setup stay saved).",
+            f"Confirm wipe reset for **{farm_record['farm_name']}**? This clears harvest history and stops all tables (your tables, boosters, and bushes stay saved).",
             view=build_wipe_confirmation_buttons(farm_id),
             ephemeral=True,
         )
@@ -936,7 +1101,207 @@ async def process_farm_button_interaction(discord_interaction, action_name, farm
             content=f"🧹 Wipe reset complete for **{wiped_farm['farm_name']}**.",
             view=None,
         )
-        await refresh_farm_dashboard_message(wiped_farm)
+        await refresh_farm_dashboard_message(farm_id)
+        return
+
+
+async def process_table_button_interaction(discord_interaction, action_name, table_id_text):
+    try:
+        table_id = int(table_id_text)
+    except ValueError:
+        return
+
+    table_record = find_table_by_id(DATABASE_FILE_PATH, table_id)
+    if table_record is None:
+        await discord_interaction.response.send_message("That table no longer exists.", ephemeral=True)
+        return
+
+    farm_record = find_farm_by_id(DATABASE_FILE_PATH, table_record["farm_id"])
+    if farm_record is None:
+        await discord_interaction.response.send_message("That farm no longer exists.", ephemeral=True)
+        return
+
+    if not can_user_control_farm(discord_interaction, farm_record):
+        await discord_interaction.response.send_message(
+            "Only this personal farm's owner (or a server admin) can control its tables.",
+            ephemeral=True,
+        )
+        return
+
+    farm_id = farm_record["farm_id"]
+
+    if action_name in ("robrun_table_harvest", "robrun_table_harvest_from_ping"):
+        cycle_seconds, average_payout = compute_table_cycle_and_average_payout(farm_record, table_record)
+        current_unix_time = int(time.time())
+        next_ready_unix = current_unix_time + cycle_seconds
+
+        updated_table = record_table_harvest_and_restart(
+            database_file_path=DATABASE_FILE_PATH,
+            farm_id=farm_id,
+            table_id=table_id,
+            table_number=table_record["table_number"],
+            harvested_by_user_id=discord_interaction.user.id,
+            harvested_by_name=discord_interaction.user.display_name,
+            current_unix_time=current_unix_time,
+            next_ready_unix_time=next_ready_unix,
+            estimated_payout=average_payout,
+        )
+
+        if action_name == "robrun_table_harvest_from_ping":
+            await discord_interaction.response.edit_message(
+                content=(
+                    f"✅ **{farm_record['farm_name']} — Table {updated_table['table_number']}** "
+                    f"harvested by {discord_interaction.user.mention} — next ready <t:{next_ready_unix}:R> (at <t:{next_ready_unix}:t>)."
+                ),
+                view=None,
+            )
+        else:
+            all_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+            await discord_interaction.response.edit_message(
+                embed=build_table_control_embed(farm_record, updated_table),
+                view=build_table_control_buttons(updated_table, len(all_tables)),
+            )
+        await refresh_farm_dashboard_message(farm_id)
+        return
+
+    if action_name == "robrun_table_start":
+        cycle_seconds, _ = compute_table_cycle_and_average_payout(farm_record, table_record)
+        current_unix_time = int(time.time())
+        next_ready_unix = current_unix_time + cycle_seconds
+        skip_five_minute_warning = 1 if cycle_seconds <= FIVE_MINUTE_WARNING_SECONDS else 0
+
+        updated_table = update_table_fields(
+            DATABASE_FILE_PATH,
+            table_id,
+            {
+                "is_timer_running": 1,
+                "timer_started_at_unix": current_unix_time,
+                "timer_ready_at_unix": next_ready_unix,
+                "five_minute_warning_sent": skip_five_minute_warning,
+                "ready_alert_sent": 0,
+            },
+        )
+        all_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+        await discord_interaction.response.edit_message(
+            embed=build_table_control_embed(farm_record, updated_table),
+            view=build_table_control_buttons(updated_table, len(all_tables)),
+        )
+        await refresh_farm_dashboard_message(farm_id)
+        return
+
+    if action_name in ("robrun_table_stop", "robrun_table_stop_from_ping"):
+        updated_table = update_table_fields(
+            DATABASE_FILE_PATH,
+            table_id,
+            {
+                "is_timer_running": 0,
+                "timer_started_at_unix": None,
+                "timer_ready_at_unix": None,
+                "five_minute_warning_sent": 0,
+                "ready_alert_sent": 0,
+            },
+        )
+        if action_name == "robrun_table_stop_from_ping":
+            await discord_interaction.response.edit_message(
+                content=(
+                    f"⏸️ **{farm_record['farm_name']} — Table {updated_table['table_number']}** "
+                    f"stopped by {discord_interaction.user.mention}."
+                ),
+                view=None,
+            )
+        else:
+            all_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+            await discord_interaction.response.edit_message(
+                embed=build_table_control_embed(farm_record, updated_table),
+                view=build_table_control_buttons(updated_table, len(all_tables)),
+            )
+        await refresh_farm_dashboard_message(farm_id)
+        return
+
+    if action_name in (
+        "robrun_table_cycle_fan",
+        "robrun_table_cycle_pump",
+        "robrun_table_cycle_uv",
+        "robrun_table_reset_boosters",
+        "robrun_table_clear_custom",
+    ):
+        fields_to_update = {}
+        if action_name == "robrun_table_cycle_fan":
+            fields_to_update["fan_count"] = (clamp_booster_count(table_record["fan_count"]) + 1) % (MAX_BOOSTERS_PER_TYPE + 1)
+            fields_to_update["custom_duration_minutes"] = None
+        elif action_name == "robrun_table_cycle_pump":
+            fields_to_update["water_pump_count"] = (clamp_booster_count(table_record["water_pump_count"]) + 1) % (MAX_BOOSTERS_PER_TYPE + 1)
+            fields_to_update["custom_duration_minutes"] = None
+        elif action_name == "robrun_table_cycle_uv":
+            fields_to_update["uv_lamp_count"] = (clamp_booster_count(table_record["uv_lamp_count"]) + 1) % (MAX_BOOSTERS_PER_TYPE + 1)
+            fields_to_update["custom_duration_minutes"] = None
+        elif action_name == "robrun_table_reset_boosters":
+            fields_to_update["fan_count"] = 0
+            fields_to_update["water_pump_count"] = 0
+            fields_to_update["uv_lamp_count"] = 0
+            fields_to_update["custom_duration_minutes"] = None
+        elif action_name == "robrun_table_clear_custom":
+            fields_to_update["custom_duration_minutes"] = None
+
+        updated_table = update_table_fields(DATABASE_FILE_PATH, table_id, fields_to_update)
+        all_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+        await discord_interaction.response.edit_message(
+            embed=build_table_control_embed(farm_record, updated_table),
+            view=build_table_control_buttons(updated_table, len(all_tables)),
+        )
+        await refresh_farm_dashboard_message(farm_id)
+        return
+
+    if action_name == "robrun_table_open_sync":
+        await discord_interaction.response.send_modal(
+            SyncTableRemainingTimeModal(
+                table_id,
+                table_record["table_number"],
+                farm_record["farm_name"],
+                handle_table_sync_modal_submission,
+                on_error_handler=send_interaction_error_reply,
+            )
+        )
+        return
+
+    if action_name == "robrun_table_open_bushes":
+        await discord_interaction.response.send_modal(
+            TableBushesSetupModal(
+                table_record,
+                farm_record["farm_name"],
+                handle_table_bushes_submission,
+                on_error_handler=send_interaction_error_reply,
+            )
+        )
+        return
+
+    if action_name == "robrun_table_open_custom":
+        await discord_interaction.response.send_modal(
+            CustomTableCycleMinutesModal(
+                table_id,
+                table_record["table_number"],
+                farm_record["farm_name"],
+                table_record["custom_duration_minutes"],
+                handle_table_custom_minutes_submission,
+                on_error_handler=send_interaction_error_reply,
+            )
+        )
+        return
+
+    if action_name == "robrun_table_delete":
+        was_deleted = delete_grow_table(DATABASE_FILE_PATH, farm_id, table_id)
+        if not was_deleted:
+            await discord_interaction.response.send_message(
+                "A Grow Room must keep at least 1 table.",
+                ephemeral=True,
+            )
+            return
+        await discord_interaction.response.edit_message(
+            content=f"🗑️ Removed **Table {table_record['table_number']}** from **{farm_record['farm_name']}**.",
+            embed=None,
+            view=None,
+        )
+        await refresh_farm_dashboard_message(farm_id)
         return
 
 
@@ -944,71 +1309,82 @@ async def process_farm_button_interaction(discord_interaction, action_name, farm
 async def check_and_send_farm_timer_alerts():
     try:
         current_unix_time = int(time.time())
-        running_farms = list_running_farms(DATABASE_FILE_PATH)
+        running_tables = list_running_tables_with_farms(DATABASE_FILE_PATH)
+        farms_needing_dashboard_refresh = set()
 
-        for farm_record in running_farms:
-            ready_unix = farm_record["timer_ready_at_unix"]
+        for table_entry in running_tables:
+            ready_unix = table_entry["timer_ready_at_unix"]
             seconds_until_ready = ready_unix - current_unix_time
-            ping_mention = build_ping_target_mention(farm_record)
+            ping_mention = build_ping_target_mention(table_entry)
+            table_label = f"**{table_entry['farm_name']} — Table {table_entry['table_number']}**"
 
-            if not farm_record["ready_alert_sent"] and seconds_until_ready <= 0:
-                alert_channel = await fetch_text_channel(farm_record["channel_id"])
+            if not table_entry["ready_alert_sent"] and seconds_until_ready <= 0:
+                alert_channel = await fetch_text_channel(table_entry["channel_id"])
                 if alert_channel is not None:
                     try:
                         await alert_channel.send(
                             content=(
-                                f"🌿 {ping_mention} **{farm_record['farm_name']}** is **READY TO HARVEST!**\n"
-                                "Click **Harvested (Restart Timer)** once you collect to log it and start the next cycle."
+                                f"🌿 {ping_mention} {table_label} is **READY TO HARVEST!**\n"
+                                "Click below once harvested to log it and restart this table's timer."
                             ),
-                            view=build_ready_ping_buttons(farm_record["farm_id"]),
+                            view=build_ready_ping_buttons(table_entry["table_id"], table_entry["table_number"]),
                         )
                     except discord.Forbidden as permission_error:
                         capture_and_store_bot_error(
-                            f"alert_ready_forbidden:farm_{farm_record['farm_id']}",
+                            f"alert_ready_forbidden:table_{table_entry['table_id']}",
                             permission_error,
                         )
                     except discord.HTTPException as send_error:
-                        capture_and_store_bot_error(f"alert_ready:farm_{farm_record['farm_id']}", send_error)
+                        capture_and_store_bot_error(
+                            f"alert_ready:table_{table_entry['table_id']}",
+                            send_error,
+                        )
                         continue
 
-                updated_farm = update_farm_fields(
+                update_table_fields(
                     DATABASE_FILE_PATH,
-                    farm_record["farm_id"],
+                    table_entry["table_id"],
                     {"ready_alert_sent": 1, "five_minute_warning_sent": 1},
                 )
-                await refresh_farm_dashboard_message(updated_farm)
+                farms_needing_dashboard_refresh.add(table_entry["farm_id"])
                 continue
 
             should_send_warning = (
-                bool(farm_record["warning_five_minutes_enabled"])
-                and not farm_record["five_minute_warning_sent"]
-                and not farm_record["ready_alert_sent"]
+                bool(table_entry["warning_five_minutes_enabled"])
+                and not table_entry["five_minute_warning_sent"]
+                and not table_entry["ready_alert_sent"]
                 and 0 < seconds_until_ready <= FIVE_MINUTE_WARNING_SECONDS
             )
             if should_send_warning:
-                alert_channel = await fetch_text_channel(farm_record["channel_id"])
+                alert_channel = await fetch_text_channel(table_entry["channel_id"])
                 if alert_channel is not None:
                     try:
                         await alert_channel.send(
                             content=(
-                                f"⏳ {ping_mention} **{farm_record['farm_name']}** is ready "
+                                f"⏳ {ping_mention} {table_label} is ready "
                                 f"**<t:{ready_unix}:R>** (at <t:{ready_unix}:t>) — head back to base!"
                             )
                         )
                     except discord.Forbidden as permission_error:
                         capture_and_store_bot_error(
-                            f"alert_5m_forbidden:farm_{farm_record['farm_id']}",
+                            f"alert_5m_forbidden:table_{table_entry['table_id']}",
                             permission_error,
                         )
                     except discord.HTTPException as send_error:
-                        capture_and_store_bot_error(f"alert_5m_warning:farm_{farm_record['farm_id']}", send_error)
+                        capture_and_store_bot_error(
+                            f"alert_5m_warning:table_{table_entry['table_id']}",
+                            send_error,
+                        )
                         continue
 
-                update_farm_fields(
+                update_table_fields(
                     DATABASE_FILE_PATH,
-                    farm_record["farm_id"],
+                    table_entry["table_id"],
                     {"five_minute_warning_sent": 1},
                 )
+
+        for farm_id in farms_needing_dashboard_refresh:
+            await refresh_farm_dashboard_message(farm_id)
     except Exception as loop_error:
         capture_and_store_bot_error("alert_loop", loop_error)
 

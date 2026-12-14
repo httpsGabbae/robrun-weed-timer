@@ -4,11 +4,19 @@ import sqlite3
 import tempfile
 
 from build_farm_dashboard_and_buttons import (
-    CustomCycleMinutesModal,
-    ProfitSetupModal,
-    SyncRemainingTimeModal,
+    CustomTableCycleMinutesModal,
+    RoomNotorietyModal,
+    SyncTableRemainingTimeModal,
+    TableBushesSetupModal,
     build_error_logs_embed,
+    build_farm_dashboard_buttons,
+    build_farm_dashboard_embed,
     build_farm_help_embed,
+    build_ready_ping_buttons,
+    build_table_control_buttons,
+    build_table_control_embed,
+    build_test_alarm_buttons,
+    build_wipe_confirmation_buttons,
     parse_minutes_input,
 )
 from calculate_grow_cycle_and_profit_estimates import (
@@ -19,18 +27,22 @@ from calculate_grow_cycle_and_profit_estimates import (
     format_duration_text,
 )
 from manage_farm_timer_sqlite_database import (
+    add_grow_table_to_farm,
     clear_bot_error_logs,
     create_weed_farm,
+    delete_grow_table,
     delete_weed_farm,
+    find_farm_by_id,
     find_farm_by_name,
     initialize_farm_database,
     list_recent_bot_error_logs,
     list_recent_harvest_entries,
-    list_running_farms,
+    list_running_tables_with_farms,
+    list_tables_for_farm,
     record_bot_error_log,
-    record_farm_harvest_and_restart,
+    record_table_harvest_and_restart,
     reset_farm_stats_for_wipe,
-    update_farm_fields,
+    update_table_fields,
 )
 
 
@@ -44,18 +56,17 @@ def verify_grow_cycle_math():
     assert calculate_grow_cycle_seconds(0, 1, 1, FORMULA_TIME_REDUCTION, None) == 2232
     assert calculate_grow_cycle_seconds(1, 1, 1, FORMULA_TIME_REDUCTION, None) == 1800
 
-    # Up to 3 of each booster per table (3 fans = +36%, 3 pumps = +42%, 3 UVs = +72%)
+    # 0-3 boosters independently per table
     assert calculate_grow_cycle_seconds(3, 0, 0, FORMULA_TIME_REDUCTION, None) == 2304
     assert calculate_grow_cycle_seconds(0, 0, 3, FORMULA_TIME_REDUCTION, None) == 1008
     assert calculate_grow_cycle_seconds(3, 3, 3, FORMULA_SPEED_MULTIPLIER, None) == 1440
-    # Over-max counts clamp safely to 3
     assert calculate_grow_cycle_seconds(9, 9, 9, FORMULA_SPEED_MULTIPLIER, None) == 1440
 
     assert calculate_grow_cycle_seconds(1, 1, 1, FORMULA_SPEED_MULTIPLIER, None) == 2400
     assert calculate_grow_cycle_seconds(0, 0, 0, FORMULA_SPEED_MULTIPLIER, 27.5) == 1650
 
     assert format_duration_text(3600) == "1h 0m"
-    assert format_duration_text(3168) == "52m 48s"
+    assert format_duration_text(2736) == "45m 36s"
     assert format_duration_text(1800) == "30m"
 
     assert abs(parse_minutes_input("14:30") - 14.5) < 0.0001
@@ -69,22 +80,33 @@ def verify_grow_cycle_math():
 
 
 def verify_profit_math():
-    estimate = calculate_farm_profit_estimates(
-        uncommon_bush_count=2,
-        epic_bush_count=4,
+    # Table 1: 6 Green (Uncommon) bushes with only 1 UV Lamp (45m 36s = 2736s)
+    green_uv_table = calculate_farm_profit_estimates(
+        uncommon_bush_count=6,
+        epic_bush_count=0,
+        legendary_bush_count=0,
+        notoriety_bonus_percent=0,
+        cycle_duration_seconds=2736,
+    )
+    assert green_uv_table["total_bush_count"] == 6
+    assert green_uv_table["minimum_harvest_dollars"] == 48000
+    assert green_uv_table["average_harvest_dollars"] == 72000
+    assert green_uv_table["maximum_harvest_dollars"] == 96000
+    assert green_uv_table["average_hourly_dollars"] == round(72000 * (3600 / 2736))
+
+    # Table 2: 6 Gold (Legendary) bushes maxed (30m = 1800s)
+    gold_max_table = calculate_farm_profit_estimates(
+        uncommon_bush_count=0,
+        epic_bush_count=0,
         legendary_bush_count=6,
         notoriety_bonus_percent=0,
         cycle_duration_seconds=1800,
     )
-    # 1-bag total = (2*4000) + (4*6000) + (6*8000) = 8000 + 24000 + 48000 = 80,000
-    assert estimate["total_bush_count"] == 12
-    assert estimate["minimum_harvest_dollars"] == 160000
-    assert estimate["average_harvest_dollars"] == 240000
-    assert estimate["maximum_harvest_dollars"] == 320000
-    assert estimate["average_hourly_dollars"] == 480000
+    assert gold_max_table["average_harvest_dollars"] == 144000
+    assert gold_max_table["average_hourly_dollars"] == 288000
 
 
-def verify_sqlite_persistence():
+def verify_sqlite_per_table_persistence_and_migration():
     with tempfile.TemporaryDirectory() as temp_folder:
         test_database_path = os.path.join(temp_folder, "test_robrun_timers.sqlite3")
         initialize_farm_database(test_database_path)
@@ -97,59 +119,76 @@ def verify_sqlite_persistence():
             farm_mode="crew",
             owner_user_id=3003,
             ping_role_id=4004,
+            initial_table_count=2,
         )
-        assert created_farm["farm_name"] == "Crew Base"
+        tables = list_tables_for_farm(test_database_path, created_farm["farm_id"])
+        assert len(tables) == 2
 
-        lookup_case_insensitive = find_farm_by_name(test_database_path, 1001, "crew base")
-        assert lookup_case_insensitive is not None
-        assert lookup_case_insensitive["farm_id"] == created_farm["farm_id"]
-
-        updated_farm = update_farm_fields(
+        # Configure Table 1: Green plants + UV only; Table 2: Gold plants + 1/1/1 boosters
+        table_one = update_table_fields(
             test_database_path,
-            created_farm["farm_id"],
-            {"fan_count": 3, "water_pump_count": 2, "uv_lamp_count": 3},
+            tables[0]["table_id"],
+            {"uv_lamp_count": 1, "uncommon_bush_count": 6},
         )
-        assert updated_farm["fan_count"] == 3
-        assert updated_farm["water_pump_count"] == 2
-        assert updated_farm["uv_lamp_count"] == 3
+        table_two = update_table_fields(
+            test_database_path,
+            tables[1]["table_id"],
+            {"fan_count": 1, "water_pump_count": 1, "uv_lamp_count": 1, "legendary_bush_count": 6},
+        )
+        assert table_one["uv_lamp_count"] == 1 and table_one["fan_count"] == 0
+        assert table_two["legendary_bush_count"] == 6
 
-        harvested_farm = record_farm_harvest_and_restart(
+        # Harvest Table 1 independently
+        record_table_harvest_and_restart(
             database_file_path=test_database_path,
             farm_id=created_farm["farm_id"],
+            table_id=table_one["table_id"],
+            table_number=1,
             harvested_by_user_id=5005,
             harvested_by_name="SquadMate",
             current_unix_time=10000,
-            next_ready_unix_time=11800,
-            estimated_payout=240000,
+            next_ready_unix_time=12736,
+            estimated_payout=72000,
         )
-        assert harvested_farm["is_timer_running"] == 1
-        assert harvested_farm["total_harvest_count"] == 1
-        assert harvested_farm["estimated_cumulative_earnings"] == 240000
-        assert harvested_farm["last_harvested_by_name"] == "SquadMate"
-        assert len(list_running_farms(test_database_path)) == 1
-        assert len(list_recent_harvest_entries(test_database_path, created_farm["farm_id"])) == 1
+        running_tables = list_running_tables_with_farms(test_database_path)
+        assert len(running_tables) == 1
+        assert running_tables[0]["table_number"] == 1
 
-        wiped_farm = reset_farm_stats_for_wipe(test_database_path, created_farm["farm_id"])
-        assert wiped_farm["total_harvest_count"] == 0
-        assert wiped_farm["is_timer_running"] == 0
-        assert wiped_farm["uv_lamp_count"] == 3
-        assert len(list_recent_harvest_entries(test_database_path, created_farm["farm_id"])) == 0
+        refreshed_farm = find_farm_by_id(test_database_path, created_farm["farm_id"])
+        assert refreshed_farm["total_harvest_count"] == 1
+        assert refreshed_farm["estimated_cumulative_earnings"] == 72000
+
+        # Add up to 6 tables max, then verify 7th is rejected
+        for _ in range(4):
+            assert add_grow_table_to_farm(test_database_path, created_farm["farm_id"]) is not None
+        assert add_grow_table_to_farm(test_database_path, created_farm["farm_id"]) is None
+
+        all_six_tables = list_tables_for_farm(test_database_path, created_farm["farm_id"])
+        assert len(all_six_tables) == 6
+        assert delete_grow_table(test_database_path, created_farm["farm_id"], all_six_tables[-1]["table_id"]) is True
+        assert len(list_tables_for_farm(test_database_path, created_farm["farm_id"])) == 5
+
+        # Wipe reset stops all tables and clears stats while keeping tables, boosters, and bushes
+        reset_farm_stats_for_wipe(test_database_path, created_farm["farm_id"])
+        assert list_running_tables_with_farms(test_database_path) == []
+        wiped_tables = list_tables_for_farm(test_database_path, created_farm["farm_id"])
+        assert wiped_tables[0]["uv_lamp_count"] == 1
+        assert wiped_tables[0]["uncommon_bush_count"] == 6
+
+        # Verify error logs table
+        record_bot_error_log(test_database_path, "component:test", "ValueError: sample failure", 12345)
+        stored_errors = list_recent_bot_error_logs(test_database_path)
+        assert len(stored_errors) == 1
+        assert len(build_error_logs_embed(stored_errors).fields) == 1
+        clear_bot_error_logs(test_database_path)
+        assert list_recent_bot_error_logs(test_database_path) == []
 
         delete_weed_farm(test_database_path, created_farm["farm_id"])
         assert find_farm_by_name(test_database_path, 1001, "Crew Base") is None
 
-        record_bot_error_log(test_database_path, "button:test", "ValueError: sample failure", 12345)
-        stored_errors = list_recent_bot_error_logs(test_database_path)
-        assert len(stored_errors) == 1
-        assert stored_errors[0]["error_source"] == "button:test"
-        error_embed = build_error_logs_embed(stored_errors)
-        assert len(error_embed.fields) == 1
-        clear_bot_error_logs(test_database_path)
-        assert list_recent_bot_error_logs(test_database_path) == []
-
-    # Verify safe migration from older has_fan/has_water_pump/has_uv_lamp schema
+    # Verify zero-data-loss migration from older whole-room weed_farms table into grow_tables Table 1
     with tempfile.TemporaryDirectory() as legacy_folder:
-        legacy_db_path = os.path.join(legacy_folder, "legacy.sqlite3")
+        legacy_db_path = os.path.join(legacy_folder, "legacy_whole_room.sqlite3")
         legacy_conn = sqlite3.connect(legacy_db_path)
         legacy_conn.execute(
             """
@@ -160,26 +199,56 @@ def verify_sqlite_persistence():
                 farm_name TEXT NOT NULL,
                 farm_mode TEXT NOT NULL DEFAULT 'personal',
                 owner_user_id INTEGER NOT NULL,
-                has_fan INTEGER NOT NULL DEFAULT 0,
-                has_water_pump INTEGER NOT NULL DEFAULT 0,
-                has_uv_lamp INTEGER NOT NULL DEFAULT 0
+                ping_role_id INTEGER,
+                fan_count INTEGER NOT NULL DEFAULT 0,
+                water_pump_count INTEGER NOT NULL DEFAULT 0,
+                uv_lamp_count INTEGER NOT NULL DEFAULT 0,
+                formula_mode TEXT NOT NULL DEFAULT 'time_reduction',
+                custom_duration_minutes REAL,
+                warning_five_minutes_enabled INTEGER NOT NULL DEFAULT 1,
+                uncommon_bush_count INTEGER NOT NULL DEFAULT 0,
+                epic_bush_count INTEGER NOT NULL DEFAULT 0,
+                legendary_bush_count INTEGER NOT NULL DEFAULT 0,
+                notoriety_bonus_percent REAL NOT NULL DEFAULT 0,
+                is_timer_running INTEGER NOT NULL DEFAULT 0,
+                timer_started_at_unix INTEGER,
+                timer_ready_at_unix INTEGER,
+                five_minute_warning_sent INTEGER NOT NULL DEFAULT 0,
+                ready_alert_sent INTEGER NOT NULL DEFAULT 0,
+                dashboard_channel_id INTEGER,
+                dashboard_message_id INTEGER,
+                total_harvest_count INTEGER NOT NULL DEFAULT 0,
+                estimated_cumulative_earnings INTEGER NOT NULL DEFAULT 0,
+                last_harvested_by_user_id INTEGER,
+                last_harvested_by_name TEXT,
+                last_harvested_at_unix INTEGER
             )
             """
         )
         legacy_conn.execute(
-            "INSERT INTO weed_farms (guild_id, channel_id, farm_name, owner_user_id, has_fan, has_water_pump, has_uv_lamp) VALUES (1, 2, 'Old Farm', 3, 1, 0, 1)"
+            """
+            INSERT INTO weed_farms (
+                guild_id, channel_id, farm_name, owner_user_id,
+                uv_lamp_count, uncommon_bush_count, is_timer_running, timer_ready_at_unix, total_harvest_count
+            )
+            VALUES (1, 2, 'Old Room', 3, 1, 6, 1, 99999, 4)
+            """
         )
         legacy_conn.commit()
         legacy_conn.close()
 
         initialize_farm_database(legacy_db_path)
-        migrated_farm = find_farm_by_name(legacy_db_path, 1, "Old Farm")
-        assert migrated_farm["fan_count"] == 1
-        assert migrated_farm["water_pump_count"] == 0
-        assert migrated_farm["uv_lamp_count"] == 1
+        migrated_farm = find_farm_by_name(legacy_db_path, 1, "Old Room")
+        migrated_tables = list_tables_for_farm(legacy_db_path, migrated_farm["farm_id"])
+        assert len(migrated_tables) == 1
+        assert migrated_tables[0]["table_number"] == 1
+        assert migrated_tables[0]["uv_lamp_count"] == 1
+        assert migrated_tables[0]["uncommon_bush_count"] == 6
+        assert migrated_tables[0]["is_timer_running"] == 1
+        assert migrated_tables[0]["total_harvest_count"] == 4
 
 
-def verify_help_embed():
+def verify_help_embeds_views_and_modals():
     help_embed = build_farm_help_embed()
     all_help_text = (help_embed.description or "") + "\n" + "\n".join(
         field.value for field in help_embed.fields
@@ -187,7 +256,7 @@ def verify_help_embed():
     for field in help_embed.fields:
         assert len(field.value) <= 1024
 
-    expected_commands = [
+    for command_text in (
         "/farm-create",
         "/farm-dashboard",
         "/farm-start",
@@ -198,44 +267,95 @@ def verify_help_embed():
         "/farm-wipe",
         "/farm-delete",
         "/farm-errors",
+        "/test-alarm",
         "/farm-help",
-    ]
-    for command_text in expected_commands:
+    ):
         assert command_text in all_help_text, f"Missing {command_text} from help embed"
 
-
-def verify_discord_modal_limits():
     long_farm_name = "A" * 40
     sample_farm = {
         "farm_id": 1,
         "farm_name": long_farm_name,
-        "uncommon_bush_count": 2,
-        "epic_bush_count": 4,
-        "legendary_bush_count": 6,
-        "notoriety_bonus_percent": 15,
+        "farm_mode": "crew",
+        "owner_user_id": 1,
+        "ping_role_id": 2,
+        "formula_mode": FORMULA_TIME_REDUCTION,
+        "warning_five_minutes_enabled": 1,
+        "notoriety_bonus_percent": 10,
+        "total_harvest_count": 2,
+        "estimated_cumulative_earnings": 216000,
+        "last_harvested_by_name": "Doru",
+        "last_harvested_at_unix": 1000,
     }
+    sample_tables = [
+        {
+            "table_id": 10,
+            "farm_id": 1,
+            "table_number": 1,
+            "fan_count": 0,
+            "water_pump_count": 0,
+            "uv_lamp_count": 1,
+            "custom_duration_minutes": None,
+            "uncommon_bush_count": 6,
+            "epic_bush_count": 0,
+            "legendary_bush_count": 0,
+            "is_timer_running": 1,
+            "timer_started_at_unix": 1000,
+            "timer_ready_at_unix": 3736,
+            "total_harvest_count": 1,
+            "estimated_cumulative_earnings": 72000,
+        },
+        {
+            "table_id": 11,
+            "farm_id": 1,
+            "table_number": 2,
+            "fan_count": 1,
+            "water_pump_count": 1,
+            "uv_lamp_count": 1,
+            "custom_duration_minutes": None,
+            "uncommon_bush_count": 0,
+            "epic_bush_count": 0,
+            "legendary_bush_count": 6,
+            "is_timer_running": 1,
+            "timer_started_at_unix": 1000,
+            "timer_ready_at_unix": 2800,
+            "total_harvest_count": 1,
+            "estimated_cumulative_earnings": 144000,
+        },
+    ]
 
-    async def inspect_modals():
+    room_embed = build_farm_dashboard_embed(sample_farm, sample_tables, [], current_unix_time=2000)
+    assert all(len(field.value) <= 1024 for field in room_embed.fields)
+    table_embed = build_table_control_embed(sample_farm, sample_tables[0], current_unix_time=2000)
+    assert "45m 36s" in table_embed.description
+
+    async def inspect_discord_components():
         async def noop_handler(*unused_args):
             return None
 
+        build_farm_dashboard_buttons(sample_farm, sample_tables, current_unix_time=2000)
+        build_table_control_buttons(sample_tables[0], len(sample_tables))
+        build_ready_ping_buttons(10, 1)
+        build_test_alarm_buttons()
+        build_wipe_confirmation_buttons(1)
+
         modals_to_check = [
-            SyncRemainingTimeModal(1, long_farm_name, noop_handler),
-            CustomCycleMinutesModal(1, long_farm_name, 30, noop_handler),
-            ProfitSetupModal(sample_farm, noop_handler),
+            SyncTableRemainingTimeModal(10, 1, long_farm_name, noop_handler),
+            CustomTableCycleMinutesModal(10, 1, long_farm_name, 30, noop_handler),
+            TableBushesSetupModal(sample_tables[0], long_farm_name, noop_handler),
+            RoomNotorietyModal(sample_farm, noop_handler),
         ]
         for modal in modals_to_check:
-            assert len(modal.title) <= 45, f"Modal title too long: {modal.title}"
+            assert len(modal.title) <= 45, f"Modal title too long ({len(modal.title)}): {modal.title}"
             for modal_item in modal.children:
                 assert len(modal_item.label) <= 45, f"Input label too long ({len(modal_item.label)}): {modal_item.label}"
 
-    asyncio.run(inspect_modals())
+    asyncio.run(inspect_discord_components())
 
 
 if __name__ == "__main__":
     verify_grow_cycle_math()
     verify_profit_math()
-    verify_sqlite_persistence()
-    verify_help_embed()
-    verify_discord_modal_limits()
-    print("All ROB RUN weed farm timer, profit, help, modal, and SQLite checks passed.")
+    verify_sqlite_per_table_persistence_and_migration()
+    verify_help_embeds_views_and_modals()
+    print("All ROB RUN per-table timer, profit, migration, help, modal, and SQLite checks passed.")
