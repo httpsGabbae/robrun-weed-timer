@@ -1,10 +1,16 @@
+import math
 import time
 import discord
 
 from calculate_grow_cycle_and_profit_estimates import (
+    FAN_BOOST_PERCENT,
     FORMULA_SPEED_MULTIPLIER,
+    MAX_BOOSTERS_PER_TYPE,
+    UV_LAMP_BOOST_PERCENT,
+    WATER_PUMP_BOOST_PERCENT,
     calculate_farm_profit_estimates,
     calculate_grow_cycle_seconds,
+    clamp_booster_count,
     describe_active_boosters,
     format_duration_text,
 )
@@ -18,10 +24,12 @@ def parse_minutes_input(raw_minutes_text):
         seconds_value = int(second_part.strip())
         if minutes_value < 0 or seconds_value < 0 or seconds_value >= 60:
             raise ValueError("Invalid mm:ss format.")
+        if minutes_value == 0 and seconds_value == 0:
+            raise ValueError("Duration must be greater than zero.")
         return minutes_value + (seconds_value / 60.0)
 
     decimal_minutes = float(cleaned_text)
-    if decimal_minutes <= 0:
+    if not math.isfinite(decimal_minutes) or decimal_minutes <= 0:
         raise ValueError("Duration must be greater than zero.")
     return decimal_minutes
 
@@ -36,9 +44,9 @@ def build_farm_dashboard_embed(farm_record, recent_harvest_entries, current_unix
     now_unix = int(time.time()) if current_unix_time is None else int(current_unix_time)
 
     cycle_seconds = calculate_grow_cycle_seconds(
-        has_fan=bool(farm_record["has_fan"]),
-        has_water_pump=bool(farm_record["has_water_pump"]),
-        has_uv_lamp=bool(farm_record["has_uv_lamp"]),
+        fan_count=farm_record["fan_count"],
+        water_pump_count=farm_record["water_pump_count"],
+        uv_lamp_count=farm_record["uv_lamp_count"],
         formula_mode=farm_record["formula_mode"],
         custom_duration_minutes=farm_record["custom_duration_minutes"],
     )
@@ -70,9 +78,9 @@ def build_farm_dashboard_embed(farm_record, recent_harvest_entries, current_unix
     )
 
     booster_description = describe_active_boosters(
-        has_fan=bool(farm_record["has_fan"]),
-        has_water_pump=bool(farm_record["has_water_pump"]),
-        has_uv_lamp=bool(farm_record["has_uv_lamp"]),
+        fan_count=farm_record["fan_count"],
+        water_pump_count=farm_record["water_pump_count"],
+        uv_lamp_count=farm_record["uv_lamp_count"],
         formula_mode=farm_record["formula_mode"],
         custom_duration_minutes=farm_record["custom_duration_minutes"],
     )
@@ -270,16 +278,16 @@ def build_ready_ping_buttons(farm_id):
 
 def build_booster_settings_embed(farm_record):
     cycle_seconds = calculate_grow_cycle_seconds(
-        has_fan=bool(farm_record["has_fan"]),
-        has_water_pump=bool(farm_record["has_water_pump"]),
-        has_uv_lamp=bool(farm_record["has_uv_lamp"]),
+        fan_count=farm_record["fan_count"],
+        water_pump_count=farm_record["water_pump_count"],
+        uv_lamp_count=farm_record["uv_lamp_count"],
         formula_mode=farm_record["formula_mode"],
         custom_duration_minutes=farm_record["custom_duration_minutes"],
     )
     booster_summary = describe_active_boosters(
-        has_fan=bool(farm_record["has_fan"]),
-        has_water_pump=bool(farm_record["has_water_pump"]),
-        has_uv_lamp=bool(farm_record["has_uv_lamp"]),
+        fan_count=farm_record["fan_count"],
+        water_pump_count=farm_record["water_pump_count"],
+        uv_lamp_count=farm_record["uv_lamp_count"],
         formula_mode=farm_record["formula_mode"],
         custom_duration_minutes=farm_record["custom_duration_minutes"],
     )
@@ -289,8 +297,9 @@ def build_booster_settings_embed(farm_record):
         description=(
             f"**Current Cycle Length:** `{format_duration_text(cycle_seconds)}`\n"
             f"**Active Config:** {booster_summary}\n\n"
-            "Changes save right away and apply on your next **Start** or **Harvested** click "
-            "(use **Sync Time** if you want to adjust an already-running countdown)."
+            "Click **Fans**, **Pumps**, or **UV Lamps** to add `+1` per table (cycles `0 → 1 → 2 → 3 → 0`).\n"
+            "Changes save immediately and apply on your next **Start** or **Harvested** click "
+            "(use **Sync Time** to adjust an already-running countdown)."
         ),
         color=discord.Color.blurple(),
     )
@@ -299,9 +308,9 @@ def build_booster_settings_embed(farm_record):
 
 def build_booster_settings_buttons(farm_record):
     farm_id = farm_record["farm_id"]
-    has_fan = bool(farm_record["has_fan"])
-    has_water_pump = bool(farm_record["has_water_pump"])
-    has_uv_lamp = bool(farm_record["has_uv_lamp"])
+    fan_count = clamp_booster_count(farm_record["fan_count"])
+    water_pump_count = clamp_booster_count(farm_record["water_pump_count"])
+    uv_lamp_count = clamp_booster_count(farm_record["uv_lamp_count"])
     is_speed_formula = farm_record["formula_mode"] == FORMULA_SPEED_MULTIPLIER
     has_custom_minutes = (
         farm_record["custom_duration_minutes"] is not None
@@ -311,34 +320,34 @@ def build_booster_settings_buttons(farm_record):
     settings_view = discord.ui.View(timeout=None)
     settings_view.add_item(
         discord.ui.Button(
-            label="Fan (+12%)",
+            label=f"Fans: {fan_count}/{MAX_BOOSTERS_PER_TYPE} (+{fan_count * FAN_BOOST_PERCENT}%)",
             emoji="🌀",
-            style=discord.ButtonStyle.success if has_fan else discord.ButtonStyle.secondary,
+            style=discord.ButtonStyle.success if fan_count > 0 else discord.ButtonStyle.secondary,
             custom_id=f"robrun_toggle_fan:{farm_id}",
             row=0,
         )
     )
     settings_view.add_item(
         discord.ui.Button(
-            label="Water Pump (+14%)",
+            label=f"Pumps: {water_pump_count}/{MAX_BOOSTERS_PER_TYPE} (+{water_pump_count * WATER_PUMP_BOOST_PERCENT}%)",
             emoji="💧",
-            style=discord.ButtonStyle.success if has_water_pump else discord.ButtonStyle.secondary,
+            style=discord.ButtonStyle.success if water_pump_count > 0 else discord.ButtonStyle.secondary,
             custom_id=f"robrun_toggle_pump:{farm_id}",
             row=0,
         )
     )
     settings_view.add_item(
         discord.ui.Button(
-            label="UV Lamp (+24%)",
+            label=f"UV Lamps: {uv_lamp_count}/{MAX_BOOSTERS_PER_TYPE} (+{uv_lamp_count * UV_LAMP_BOOST_PERCENT}%)",
             emoji="🟣",
-            style=discord.ButtonStyle.success if has_uv_lamp else discord.ButtonStyle.secondary,
+            style=discord.ButtonStyle.success if uv_lamp_count > 0 else discord.ButtonStyle.secondary,
             custom_id=f"robrun_toggle_uv:{farm_id}",
             row=0,
         )
     )
     settings_view.add_item(
         discord.ui.Button(
-            label="Formula: 40m Max" if is_speed_formula else "Formula: 30m Max",
+            label="Formula: Speed" if is_speed_formula else "Formula: Reduction",
             emoji="📐",
             style=discord.ButtonStyle.primary,
             custom_id=f"robrun_toggle_formula:{farm_id}",
@@ -351,6 +360,15 @@ def build_booster_settings_buttons(farm_record):
             emoji="✏️",
             style=discord.ButtonStyle.secondary,
             custom_id=f"robrun_open_custom_minutes:{farm_id}",
+            row=1,
+        )
+    )
+    settings_view.add_item(
+        discord.ui.Button(
+            label="Reset Boosters",
+            emoji="🔄",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"robrun_reset_boosters:{farm_id}",
             row=1,
         )
     )
@@ -422,7 +440,7 @@ def build_farm_help_embed():
             "🌿 **Harvested (Restart)** — Logs the harvest and restarts the countdown (also on ready pings).\n"
             "▶️ **Start** / ⏸️ **Stop Timer** — Start or pause without logging a harvest.\n"
             "⏱️ **Sync Time** — Set exact remaining time mid-cycle.\n"
-            "⚙️ **Boosters & Formula** — Toggle Fan (+12%), Pump (+14%), UV (+24%), 30m vs. 40m formula, or custom minutes.\n"
+            "⚙️ **Boosters & Formula** — Add 0–3 Fans (+12% each), 0–3 Pumps (+14% each), 0–3 UV Lamps (+24% each), switch formula, or set custom minutes.\n"
             "💰 **Profit Setup** — Enter Uncommon/Epic/Legendary bush counts & Notoriety %.\n"
             "🔔 **5m Warn** — Toggle the 5-minute heads-up ping. | 🧹 **Wipe Reset** — Clear season stats."
         ),
@@ -594,7 +612,13 @@ class ProfitSetupModal(discord.ui.Modal):
             )
             return
 
-        if uncommon_count < 0 or epic_count < 0 or legendary_count < 0 or notoriety_bonus < 0:
+        if (
+            not math.isfinite(notoriety_bonus)
+            or uncommon_count < 0
+            or epic_count < 0
+            or legendary_count < 0
+            or notoriety_bonus < 0
+        ):
             await discord_interaction.response.send_message(
                 "Bush counts and notoriety bonus cannot be negative.",
                 ephemeral=True,

@@ -28,8 +28,10 @@ from calculate_grow_cycle_and_profit_estimates import (
     FIVE_MINUTE_WARNING_SECONDS,
     FORMULA_SPEED_MULTIPLIER,
     FORMULA_TIME_REDUCTION,
+    MAX_BOOSTERS_PER_TYPE,
     calculate_farm_profit_estimates,
     calculate_grow_cycle_seconds,
+    clamp_booster_count,
     format_duration_text,
 )
 from manage_farm_timer_sqlite_database import (
@@ -59,6 +61,7 @@ initialize_farm_database(DATABASE_FILE_PATH)
 DISCORD_INTENTS = discord.Intents.default()
 bot_client = discord.Client(intents=DISCORD_INTENTS)
 slash_command_tree = app_commands.CommandTree(bot_client)
+has_synced_slash_commands = False
 
 
 def capture_and_store_bot_error(error_source, error_details):
@@ -181,9 +184,9 @@ async def refresh_farm_dashboard_message(farm_record):
 
 def compute_farm_cycle_and_average_payout(farm_record):
     cycle_seconds = calculate_grow_cycle_seconds(
-        has_fan=bool(farm_record["has_fan"]),
-        has_water_pump=bool(farm_record["has_water_pump"]),
-        has_uv_lamp=bool(farm_record["has_uv_lamp"]),
+        fan_count=farm_record["fan_count"],
+        water_pump_count=farm_record["water_pump_count"],
+        uv_lamp_count=farm_record["uv_lamp_count"],
         formula_mode=farm_record["formula_mode"],
         custom_duration_minutes=farm_record["custom_duration_minutes"],
     )
@@ -596,9 +599,13 @@ async def slash_farm_stats(
             f"`{farm_record['total_harvest_count']}` harvests (~${farm_record['estimated_cumulative_earnings']:,})"
         )
 
+    overview_description = "\n".join(summary_lines)
+    if len(overview_description) > 3950:
+        overview_description = overview_description[:3947] + "..."
+
     overview_embed = discord.Embed(
         title="🌿 ROB RUN Server Weed Farms",
-        description="\n".join(summary_lines),
+        description=overview_description,
         color=discord.Color.green(),
     )
     await discord_interaction.response.send_message(embed=overview_embed, ephemeral=True)
@@ -863,17 +870,26 @@ async def process_farm_button_interaction(discord_interaction, action_name, farm
         "robrun_toggle_pump",
         "robrun_toggle_uv",
         "robrun_toggle_formula",
+        "robrun_reset_boosters",
         "robrun_clear_custom_minutes",
     ):
         fields_to_update = {}
         if action_name == "robrun_toggle_fan":
-            fields_to_update["has_fan"] = 0 if farm_record["has_fan"] else 1
+            next_fan_count = (clamp_booster_count(farm_record["fan_count"]) + 1) % (MAX_BOOSTERS_PER_TYPE + 1)
+            fields_to_update["fan_count"] = next_fan_count
             fields_to_update["custom_duration_minutes"] = None
         elif action_name == "robrun_toggle_pump":
-            fields_to_update["has_water_pump"] = 0 if farm_record["has_water_pump"] else 1
+            next_pump_count = (clamp_booster_count(farm_record["water_pump_count"]) + 1) % (MAX_BOOSTERS_PER_TYPE + 1)
+            fields_to_update["water_pump_count"] = next_pump_count
             fields_to_update["custom_duration_minutes"] = None
         elif action_name == "robrun_toggle_uv":
-            fields_to_update["has_uv_lamp"] = 0 if farm_record["has_uv_lamp"] else 1
+            next_uv_count = (clamp_booster_count(farm_record["uv_lamp_count"]) + 1) % (MAX_BOOSTERS_PER_TYPE + 1)
+            fields_to_update["uv_lamp_count"] = next_uv_count
+            fields_to_update["custom_duration_minutes"] = None
+        elif action_name == "robrun_reset_boosters":
+            fields_to_update["fan_count"] = 0
+            fields_to_update["water_pump_count"] = 0
+            fields_to_update["uv_lamp_count"] = 0
             fields_to_update["custom_duration_minutes"] = None
         elif action_name == "robrun_toggle_formula":
             next_formula = (
@@ -926,62 +942,75 @@ async def process_farm_button_interaction(discord_interaction, action_name, farm
 
 @tasks.loop(seconds=15)
 async def check_and_send_farm_timer_alerts():
-    current_unix_time = int(time.time())
-    running_farms = list_running_farms(DATABASE_FILE_PATH)
+    try:
+        current_unix_time = int(time.time())
+        running_farms = list_running_farms(DATABASE_FILE_PATH)
 
-    for farm_record in running_farms:
-        ready_unix = farm_record["timer_ready_at_unix"]
-        seconds_until_ready = ready_unix - current_unix_time
-        ping_mention = build_ping_target_mention(farm_record)
+        for farm_record in running_farms:
+            ready_unix = farm_record["timer_ready_at_unix"]
+            seconds_until_ready = ready_unix - current_unix_time
+            ping_mention = build_ping_target_mention(farm_record)
 
-        if not farm_record["ready_alert_sent"] and seconds_until_ready <= 0:
-            alert_channel = await fetch_text_channel(farm_record["channel_id"])
-            if alert_channel is not None:
-                try:
-                    await alert_channel.send(
-                        content=(
-                            f"🌿 {ping_mention} **{farm_record['farm_name']}** is **READY TO HARVEST!**\n"
-                            "Click **Harvested (Restart Timer)** once you collect to log it and start the next cycle."
-                        ),
-                        view=build_ready_ping_buttons(farm_record["farm_id"]),
-                    )
-                except (discord.Forbidden, discord.HTTPException) as send_error:
-                    capture_and_store_bot_error(f"alert_ready:farm_{farm_record['farm_id']}", send_error)
-                    continue
-
-            updated_farm = update_farm_fields(
-                DATABASE_FILE_PATH,
-                farm_record["farm_id"],
-                {"ready_alert_sent": 1, "five_minute_warning_sent": 1},
-            )
-            await refresh_farm_dashboard_message(updated_farm)
-            continue
-
-        should_send_warning = (
-            bool(farm_record["warning_five_minutes_enabled"])
-            and not farm_record["five_minute_warning_sent"]
-            and not farm_record["ready_alert_sent"]
-            and 0 < seconds_until_ready <= FIVE_MINUTE_WARNING_SECONDS
-        )
-        if should_send_warning:
-            alert_channel = await fetch_text_channel(farm_record["channel_id"])
-            if alert_channel is not None:
-                try:
-                    await alert_channel.send(
-                        content=(
-                            f"⏳ {ping_mention} **{farm_record['farm_name']}** is ready "
-                            f"**<t:{ready_unix}:R>** (at <t:{ready_unix}:t>) — head back to base!"
+            if not farm_record["ready_alert_sent"] and seconds_until_ready <= 0:
+                alert_channel = await fetch_text_channel(farm_record["channel_id"])
+                if alert_channel is not None:
+                    try:
+                        await alert_channel.send(
+                            content=(
+                                f"🌿 {ping_mention} **{farm_record['farm_name']}** is **READY TO HARVEST!**\n"
+                                "Click **Harvested (Restart Timer)** once you collect to log it and start the next cycle."
+                            ),
+                            view=build_ready_ping_buttons(farm_record["farm_id"]),
                         )
-                    )
-                except (discord.Forbidden, discord.HTTPException) as send_error:
-                    capture_and_store_bot_error(f"alert_5m_warning:farm_{farm_record['farm_id']}", send_error)
-                    continue
+                    except discord.Forbidden as permission_error:
+                        capture_and_store_bot_error(
+                            f"alert_ready_forbidden:farm_{farm_record['farm_id']}",
+                            permission_error,
+                        )
+                    except discord.HTTPException as send_error:
+                        capture_and_store_bot_error(f"alert_ready:farm_{farm_record['farm_id']}", send_error)
+                        continue
 
-            update_farm_fields(
-                DATABASE_FILE_PATH,
-                farm_record["farm_id"],
-                {"five_minute_warning_sent": 1},
+                updated_farm = update_farm_fields(
+                    DATABASE_FILE_PATH,
+                    farm_record["farm_id"],
+                    {"ready_alert_sent": 1, "five_minute_warning_sent": 1},
+                )
+                await refresh_farm_dashboard_message(updated_farm)
+                continue
+
+            should_send_warning = (
+                bool(farm_record["warning_five_minutes_enabled"])
+                and not farm_record["five_minute_warning_sent"]
+                and not farm_record["ready_alert_sent"]
+                and 0 < seconds_until_ready <= FIVE_MINUTE_WARNING_SECONDS
             )
+            if should_send_warning:
+                alert_channel = await fetch_text_channel(farm_record["channel_id"])
+                if alert_channel is not None:
+                    try:
+                        await alert_channel.send(
+                            content=(
+                                f"⏳ {ping_mention} **{farm_record['farm_name']}** is ready "
+                                f"**<t:{ready_unix}:R>** (at <t:{ready_unix}:t>) — head back to base!"
+                            )
+                        )
+                    except discord.Forbidden as permission_error:
+                        capture_and_store_bot_error(
+                            f"alert_5m_forbidden:farm_{farm_record['farm_id']}",
+                            permission_error,
+                        )
+                    except discord.HTTPException as send_error:
+                        capture_and_store_bot_error(f"alert_5m_warning:farm_{farm_record['farm_id']}", send_error)
+                        continue
+
+                update_farm_fields(
+                    DATABASE_FILE_PATH,
+                    farm_record["farm_id"],
+                    {"five_minute_warning_sent": 1},
+                )
+    except Exception as loop_error:
+        capture_and_store_bot_error("alert_loop", loop_error)
 
 
 @check_and_send_farm_timer_alerts.error
@@ -996,23 +1025,26 @@ async def wait_until_bot_ready_for_alerts():
 
 @bot_client.event
 async def on_ready():
-    target_guild_id_text = os.getenv("DISCORD_GUILD_ID", "").strip()
-    if target_guild_id_text:
-        if target_guild_id_text.isdigit():
-            target_guild = discord.Object(id=int(target_guild_id_text))
-            slash_command_tree.copy_global_to(guild=target_guild)
-            await slash_command_tree.sync(guild=target_guild)
-            print(f"Synced slash commands to guild {target_guild_id_text}.")
+    global has_synced_slash_commands
+    if not has_synced_slash_commands:
+        target_guild_id_text = os.getenv("DISCORD_GUILD_ID", "").strip()
+        if target_guild_id_text:
+            if target_guild_id_text.isdigit():
+                target_guild = discord.Object(id=int(target_guild_id_text))
+                slash_command_tree.copy_global_to(guild=target_guild)
+                await slash_command_tree.sync(guild=target_guild)
+                print(f"Synced slash commands to guild {target_guild_id_text}.")
+            else:
+                capture_and_store_bot_error(
+                    "startup:DISCORD_GUILD_ID",
+                    ValueError(f"DISCORD_GUILD_ID must be a numeric Server ID, got '{target_guild_id_text}'. Falling back to global sync."),
+                )
+                await slash_command_tree.sync()
+                print("Synced global slash commands (DISCORD_GUILD_ID was non-numeric).")
         else:
-            capture_and_store_bot_error(
-                "startup:DISCORD_GUILD_ID",
-                ValueError(f"DISCORD_GUILD_ID must be a numeric Server ID, got '{target_guild_id_text}'. Falling back to global sync."),
-            )
             await slash_command_tree.sync()
-            print("Synced global slash commands (DISCORD_GUILD_ID was non-numeric).")
-    else:
-        await slash_command_tree.sync()
-        print("Synced global slash commands.")
+            print("Synced global slash commands.")
+        has_synced_slash_commands = True
 
     if not check_and_send_farm_timer_alerts.is_running():
         check_and_send_farm_timer_alerts.start()

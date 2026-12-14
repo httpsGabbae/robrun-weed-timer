@@ -3,6 +3,7 @@ BASE_GROW_DURATION_SECONDS = 3600
 FAN_BOOST_PERCENT = 12
 WATER_PUMP_BOOST_PERCENT = 14
 UV_LAMP_BOOST_PERCENT = 24
+MAX_BOOSTERS_PER_TYPE = 3
 
 UNCOMMON_BAG_VALUE_DOLLARS = 4000
 EPIC_BAG_VALUE_DOLLARS = 6000
@@ -19,21 +20,26 @@ FORMULA_TIME_REDUCTION = "time_reduction"
 FORMULA_SPEED_MULTIPLIER = "speed_multiplier"
 
 
-def calculate_total_booster_percent(has_fan, has_water_pump, has_uv_lamp):
-    total_booster_percent = 0
-    if has_fan:
-        total_booster_percent += FAN_BOOST_PERCENT
-    if has_water_pump:
-        total_booster_percent += WATER_PUMP_BOOST_PERCENT
-    if has_uv_lamp:
-        total_booster_percent += UV_LAMP_BOOST_PERCENT
-    return total_booster_percent
+def clamp_booster_count(raw_count):
+    return max(0, min(MAX_BOOSTERS_PER_TYPE, int(raw_count or 0)))
+
+
+def calculate_total_booster_percent(fan_count, water_pump_count, uv_lamp_count):
+    safe_fan_count = clamp_booster_count(fan_count)
+    safe_pump_count = clamp_booster_count(water_pump_count)
+    safe_uv_count = clamp_booster_count(uv_lamp_count)
+
+    return (
+        (safe_fan_count * FAN_BOOST_PERCENT)
+        + (safe_pump_count * WATER_PUMP_BOOST_PERCENT)
+        + (safe_uv_count * UV_LAMP_BOOST_PERCENT)
+    )
 
 
 def calculate_grow_cycle_seconds(
-    has_fan,
-    has_water_pump,
-    has_uv_lamp,
+    fan_count,
+    water_pump_count,
+    uv_lamp_count,
     formula_mode,
     custom_duration_minutes,
 ):
@@ -42,9 +48,9 @@ def calculate_grow_cycle_seconds(
         return max(custom_seconds, MINIMUM_ALLOWED_CYCLE_SECONDS)
 
     total_booster_percent = calculate_total_booster_percent(
-        has_fan=has_fan,
-        has_water_pump=has_water_pump,
-        has_uv_lamp=has_uv_lamp,
+        fan_count=fan_count,
+        water_pump_count=water_pump_count,
+        uv_lamp_count=uv_lamp_count,
     )
 
     if formula_mode == FORMULA_SPEED_MULTIPLIER:
@@ -73,28 +79,41 @@ def format_duration_text(total_seconds):
     return f"{minutes}m"
 
 
-def describe_active_boosters(has_fan, has_water_pump, has_uv_lamp, formula_mode, custom_duration_minutes):
+def describe_active_boosters(
+    fan_count,
+    water_pump_count,
+    uv_lamp_count,
+    formula_mode,
+    custom_duration_minutes,
+):
     if custom_duration_minutes is not None and custom_duration_minutes > 0:
         custom_seconds = int(round(custom_duration_minutes * 60))
         return f"Custom timer ({format_duration_text(custom_seconds)})"
 
+    safe_fan_count = clamp_booster_count(fan_count)
+    safe_pump_count = clamp_booster_count(water_pump_count)
+    safe_uv_count = clamp_booster_count(uv_lamp_count)
+
     active_booster_names = []
-    if has_fan:
-        active_booster_names.append("Fan (+12%)")
-    if has_water_pump:
-        active_booster_names.append("Water Pump (+14%)")
-    if has_uv_lamp:
-        active_booster_names.append("UV Lamp (+24%)")
+    if safe_fan_count > 0:
+        active_booster_names.append(f"{safe_fan_count}/{MAX_BOOSTERS_PER_TYPE} Fans (+{safe_fan_count * FAN_BOOST_PERCENT}%)")
+    if safe_pump_count > 0:
+        active_booster_names.append(
+            f"{safe_pump_count}/{MAX_BOOSTERS_PER_TYPE} Pumps (+{safe_pump_count * WATER_PUMP_BOOST_PERCENT}%)"
+        )
+    if safe_uv_count > 0:
+        active_booster_names.append(f"{safe_uv_count}/{MAX_BOOSTERS_PER_TYPE} UV Lamps (+{safe_uv_count * UV_LAMP_BOOST_PERCENT}%)")
 
     if not active_booster_names:
-        booster_summary = "No boosters"
+        booster_summary = "No boosters (0/3 each)"
     else:
-        booster_summary = ", ".join(active_booster_names)
+        total_percent = calculate_total_booster_percent(safe_fan_count, safe_pump_count, safe_uv_count)
+        booster_summary = f"{', '.join(active_booster_names)} = +{total_percent}%"
 
     if formula_mode == FORMULA_SPEED_MULTIPLIER:
-        formula_label = "40m-max formula"
+        formula_label = "Speed formula"
     else:
-        formula_label = "30m-max formula"
+        formula_label = "Time-reduction formula"
 
     return f"{booster_summary} | {formula_label}"
 

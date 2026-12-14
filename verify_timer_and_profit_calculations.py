@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sqlite3
 import tempfile
 
 from build_farm_dashboard_and_buttons import (
@@ -34,17 +35,24 @@ from manage_farm_timer_sqlite_database import (
 
 
 def verify_grow_cycle_math():
-    assert calculate_grow_cycle_seconds(False, False, False, FORMULA_TIME_REDUCTION, None) == 3600
-    assert calculate_grow_cycle_seconds(True, False, False, FORMULA_TIME_REDUCTION, None) == 3168
-    assert calculate_grow_cycle_seconds(False, True, False, FORMULA_TIME_REDUCTION, None) == 3096
-    assert calculate_grow_cycle_seconds(False, False, True, FORMULA_TIME_REDUCTION, None) == 2736
-    assert calculate_grow_cycle_seconds(True, True, False, FORMULA_TIME_REDUCTION, None) == 2664
-    assert calculate_grow_cycle_seconds(True, False, True, FORMULA_TIME_REDUCTION, None) == 2304
-    assert calculate_grow_cycle_seconds(False, True, True, FORMULA_TIME_REDUCTION, None) == 2232
-    assert calculate_grow_cycle_seconds(True, True, True, FORMULA_TIME_REDUCTION, None) == 1800
+    assert calculate_grow_cycle_seconds(0, 0, 0, FORMULA_TIME_REDUCTION, None) == 3600
+    assert calculate_grow_cycle_seconds(1, 0, 0, FORMULA_TIME_REDUCTION, None) == 3168
+    assert calculate_grow_cycle_seconds(0, 1, 0, FORMULA_TIME_REDUCTION, None) == 3096
+    assert calculate_grow_cycle_seconds(0, 0, 1, FORMULA_TIME_REDUCTION, None) == 2736
+    assert calculate_grow_cycle_seconds(1, 1, 0, FORMULA_TIME_REDUCTION, None) == 2664
+    assert calculate_grow_cycle_seconds(1, 0, 1, FORMULA_TIME_REDUCTION, None) == 2304
+    assert calculate_grow_cycle_seconds(0, 1, 1, FORMULA_TIME_REDUCTION, None) == 2232
+    assert calculate_grow_cycle_seconds(1, 1, 1, FORMULA_TIME_REDUCTION, None) == 1800
 
-    assert calculate_grow_cycle_seconds(True, True, True, FORMULA_SPEED_MULTIPLIER, None) == 2400
-    assert calculate_grow_cycle_seconds(False, False, False, FORMULA_SPEED_MULTIPLIER, 27.5) == 1650
+    # Up to 3 of each booster per table (3 fans = +36%, 3 pumps = +42%, 3 UVs = +72%)
+    assert calculate_grow_cycle_seconds(3, 0, 0, FORMULA_TIME_REDUCTION, None) == 2304
+    assert calculate_grow_cycle_seconds(0, 0, 3, FORMULA_TIME_REDUCTION, None) == 1008
+    assert calculate_grow_cycle_seconds(3, 3, 3, FORMULA_SPEED_MULTIPLIER, None) == 1440
+    # Over-max counts clamp safely to 3
+    assert calculate_grow_cycle_seconds(9, 9, 9, FORMULA_SPEED_MULTIPLIER, None) == 1440
+
+    assert calculate_grow_cycle_seconds(1, 1, 1, FORMULA_SPEED_MULTIPLIER, None) == 2400
+    assert calculate_grow_cycle_seconds(0, 0, 0, FORMULA_SPEED_MULTIPLIER, 27.5) == 1650
 
     assert format_duration_text(3600) == "1h 0m"
     assert format_duration_text(3168) == "52m 48s"
@@ -52,6 +60,12 @@ def verify_grow_cycle_math():
 
     assert abs(parse_minutes_input("14:30") - 14.5) < 0.0001
     assert abs(parse_minutes_input("30") - 30.0) < 0.0001
+    for invalid_duration in ("0:00", "0", "-5", "nan", "inf"):
+        try:
+            parse_minutes_input(invalid_duration)
+            raise AssertionError(f"Expected ValueError for '{invalid_duration}'")
+        except ValueError:
+            pass
 
 
 def verify_profit_math():
@@ -93,9 +107,11 @@ def verify_sqlite_persistence():
         updated_farm = update_farm_fields(
             test_database_path,
             created_farm["farm_id"],
-            {"has_fan": 1, "has_water_pump": 1, "has_uv_lamp": 1},
+            {"fan_count": 3, "water_pump_count": 2, "uv_lamp_count": 3},
         )
-        assert updated_farm["has_uv_lamp"] == 1
+        assert updated_farm["fan_count"] == 3
+        assert updated_farm["water_pump_count"] == 2
+        assert updated_farm["uv_lamp_count"] == 3
 
         harvested_farm = record_farm_harvest_and_restart(
             database_file_path=test_database_path,
@@ -116,7 +132,7 @@ def verify_sqlite_persistence():
         wiped_farm = reset_farm_stats_for_wipe(test_database_path, created_farm["farm_id"])
         assert wiped_farm["total_harvest_count"] == 0
         assert wiped_farm["is_timer_running"] == 0
-        assert wiped_farm["has_uv_lamp"] == 1
+        assert wiped_farm["uv_lamp_count"] == 3
         assert len(list_recent_harvest_entries(test_database_path, created_farm["farm_id"])) == 0
 
         delete_weed_farm(test_database_path, created_farm["farm_id"])
@@ -130,6 +146,37 @@ def verify_sqlite_persistence():
         assert len(error_embed.fields) == 1
         clear_bot_error_logs(test_database_path)
         assert list_recent_bot_error_logs(test_database_path) == []
+
+    # Verify safe migration from older has_fan/has_water_pump/has_uv_lamp schema
+    with tempfile.TemporaryDirectory() as legacy_folder:
+        legacy_db_path = os.path.join(legacy_folder, "legacy.sqlite3")
+        legacy_conn = sqlite3.connect(legacy_db_path)
+        legacy_conn.execute(
+            """
+            CREATE TABLE weed_farms (
+                farm_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                farm_name TEXT NOT NULL,
+                farm_mode TEXT NOT NULL DEFAULT 'personal',
+                owner_user_id INTEGER NOT NULL,
+                has_fan INTEGER NOT NULL DEFAULT 0,
+                has_water_pump INTEGER NOT NULL DEFAULT 0,
+                has_uv_lamp INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        legacy_conn.execute(
+            "INSERT INTO weed_farms (guild_id, channel_id, farm_name, owner_user_id, has_fan, has_water_pump, has_uv_lamp) VALUES (1, 2, 'Old Farm', 3, 1, 0, 1)"
+        )
+        legacy_conn.commit()
+        legacy_conn.close()
+
+        initialize_farm_database(legacy_db_path)
+        migrated_farm = find_farm_by_name(legacy_db_path, 1, "Old Farm")
+        assert migrated_farm["fan_count"] == 1
+        assert migrated_farm["water_pump_count"] == 0
+        assert migrated_farm["uv_lamp_count"] == 1
 
 
 def verify_help_embed():

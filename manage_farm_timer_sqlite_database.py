@@ -9,9 +9,9 @@ ALLOWED_FARM_UPDATE_COLUMNS = {
     "farm_mode",
     "owner_user_id",
     "ping_role_id",
-    "has_fan",
-    "has_water_pump",
-    "has_uv_lamp",
+    "fan_count",
+    "water_pump_count",
+    "uv_lamp_count",
     "formula_mode",
     "custom_duration_minutes",
     "warning_five_minutes_enabled",
@@ -48,9 +48,10 @@ def resolve_database_file_path(explicit_database_path=None):
 
 @contextmanager
 def open_database_connection(database_file_path):
-    database_connection = sqlite3.connect(database_file_path)
+    database_connection = sqlite3.connect(database_file_path, timeout=10.0)
     database_connection.row_factory = sqlite3.Row
     database_connection.execute("PRAGMA foreign_keys = ON")
+    database_connection.execute("PRAGMA busy_timeout = 5000")
     try:
         with database_connection:
             yield database_connection
@@ -60,6 +61,8 @@ def open_database_connection(database_file_path):
 
 def initialize_farm_database(database_file_path):
     with open_database_connection(database_file_path) as database_connection:
+        database_connection.execute("PRAGMA journal_mode = WAL")
+        database_connection.execute("PRAGMA synchronous = NORMAL")
         database_connection.execute(
             """
             CREATE TABLE IF NOT EXISTS weed_farms (
@@ -70,9 +73,9 @@ def initialize_farm_database(database_file_path):
                 farm_mode TEXT NOT NULL DEFAULT 'personal',
                 owner_user_id INTEGER NOT NULL,
                 ping_role_id INTEGER,
-                has_fan INTEGER NOT NULL DEFAULT 0,
-                has_water_pump INTEGER NOT NULL DEFAULT 0,
-                has_uv_lamp INTEGER NOT NULL DEFAULT 0,
+                fan_count INTEGER NOT NULL DEFAULT 0,
+                water_pump_count INTEGER NOT NULL DEFAULT 0,
+                uv_lamp_count INTEGER NOT NULL DEFAULT 0,
                 formula_mode TEXT NOT NULL DEFAULT 'time_reduction',
                 custom_duration_minutes REAL,
                 warning_five_minutes_enabled INTEGER NOT NULL DEFAULT 1,
@@ -96,6 +99,23 @@ def initialize_farm_database(database_file_path):
             )
             """
         )
+
+        existing_columns = {
+            column_info["name"]
+            for column_info in database_connection.execute("PRAGMA table_info(weed_farms)").fetchall()
+        }
+        if "fan_count" not in existing_columns:
+            database_connection.execute("ALTER TABLE weed_farms ADD COLUMN fan_count INTEGER NOT NULL DEFAULT 0")
+            if "has_fan" in existing_columns:
+                database_connection.execute("UPDATE weed_farms SET fan_count = has_fan")
+        if "water_pump_count" not in existing_columns:
+            database_connection.execute("ALTER TABLE weed_farms ADD COLUMN water_pump_count INTEGER NOT NULL DEFAULT 0")
+            if "has_water_pump" in existing_columns:
+                database_connection.execute("UPDATE weed_farms SET water_pump_count = has_water_pump")
+        if "uv_lamp_count" not in existing_columns:
+            database_connection.execute("ALTER TABLE weed_farms ADD COLUMN uv_lamp_count INTEGER NOT NULL DEFAULT 0")
+            if "has_uv_lamp" in existing_columns:
+                database_connection.execute("UPDATE weed_farms SET uv_lamp_count = has_uv_lamp")
         database_connection.execute(
             """
             CREATE TABLE IF NOT EXISTS harvest_history_entries (
