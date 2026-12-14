@@ -381,6 +381,57 @@ def build_wipe_confirmation_buttons(farm_id):
     return confirmation_view
 
 
+def build_farm_help_embed():
+    help_embed = discord.Embed(
+        title="🌿 ROB RUN Weed Farm Timer — Command & Button Guide",
+        description=(
+            "Track whole-room grow timers, boosters, harvest logs, and profit estimates.\n"
+            "*Tip: On most commands, `farm_name` is optional if your server/channel only has one farm.*"
+        ),
+        color=discord.Color.green(),
+    )
+
+    help_embed.add_field(
+        name="🛠️ Setup & Overview Commands",
+        value=(
+            "`/farm-create` — Create a **personal** (`@you`) or shared **crew** (`@role`) farm and post its live dashboard.\n"
+            "`/farm-dashboard` — Post or move a farm's interactive button dashboard to this channel.\n"
+            "`/farm-stats` — View every farm in this server, or detailed harvest history for one farm.\n"
+            "`/farm-help` — Show this command and button guide."
+        ),
+        inline=False,
+    )
+
+    help_embed.add_field(
+        name="⏳ Timer & Maintenance Commands",
+        value=(
+            "`/farm-start` — Start or restart a grow countdown without logging a harvest.\n"
+            "`/farm-harvest` — Log a harvest (+profit & harvester name) and immediately restart the next cycle.\n"
+            "`/farm-stop` — Pause/stop an active countdown.\n"
+            "`/farm-sync` — Sync an in-progress timer by exact time remaining (`14`, `14.5`, or `14:30`).\n"
+            "`/farm-wipe` — Reset harvest stats & stop the timer after a server wipe (keeps boosters & bushes).\n"
+            "`/farm-delete` — Permanently delete a farm (owner or server admin only)."
+        ),
+        inline=False,
+    )
+
+    help_embed.add_field(
+        name="🎛️ Dashboard & Ping Buttons",
+        value=(
+            "🌿 **Harvested (Restart)** — Logs the harvest and restarts the countdown (also on ready pings).\n"
+            "▶️ **Start** / ⏸️ **Stop Timer** — Start or pause without logging a harvest.\n"
+            "⏱️ **Sync Time** — Set exact remaining time mid-cycle.\n"
+            "⚙️ **Boosters & Formula** — Toggle Fan (+12%), Pump (+14%), UV (+24%), 30m vs. 40m formula, or custom minutes.\n"
+            "💰 **Profit Setup** — Enter Uncommon/Epic/Legendary bush counts & Notoriety %.\n"
+            "🔔 **5m Warn** — Toggle the 5-minute heads-up ping. | 🧹 **Wipe Reset** — Clear season stats."
+        ),
+        inline=False,
+    )
+
+    help_embed.set_footer(text="ROB RUN Companion Timer • 100% standalone Discord bot")
+    return help_embed
+
+
 class SyncRemainingTimeModal(discord.ui.Modal):
     def __init__(self, farm_id, farm_name, on_submit_handler):
         super().__init__(title=f"Sync Time — {farm_name[:30]}")

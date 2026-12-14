@@ -16,6 +16,7 @@ from build_farm_dashboard_and_buttons import (
     build_booster_settings_embed,
     build_farm_dashboard_buttons,
     build_farm_dashboard_embed,
+    build_farm_help_embed,
     build_ping_target_mention,
     build_ready_ping_buttons,
     build_wipe_confirmation_buttons,
@@ -603,6 +604,11 @@ async def slash_farm_delete(
 
     delete_weed_farm(DATABASE_FILE_PATH, farm_record["farm_id"])
     await discord_interaction.response.send_message(f"🗑️ Deleted farm **{farm_record['farm_name']}**.", ephemeral=True)
+
+
+@slash_command_tree.command(name="farm-help", description="Show all ROB RUN weed farm commands and dashboard buttons.")
+async def slash_farm_help(discord_interaction: discord.Interaction):
+    await discord_interaction.response.send_message(embed=build_farm_help_embed(), ephemeral=True)
 
 
 @bot_client.event

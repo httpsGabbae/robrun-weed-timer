@@ -1,7 +1,7 @@
 import os
 import tempfile
 
-from build_farm_dashboard_and_buttons import parse_minutes_input
+from build_farm_dashboard_and_buttons import build_farm_help_embed, parse_minutes_input
 from calculate_grow_cycle_and_profit_estimates import (
     FORMULA_SPEED_MULTIPLIER,
     FORMULA_TIME_REDUCTION,
@@ -112,8 +112,33 @@ def verify_sqlite_persistence():
         assert find_farm_by_name(test_database_path, 1001, "Crew Base") is None
 
 
+def verify_help_embed():
+    help_embed = build_farm_help_embed()
+    all_help_text = (help_embed.description or "") + "\n" + "\n".join(
+        field.value for field in help_embed.fields
+    )
+    for field in help_embed.fields:
+        assert len(field.value) <= 1024
+
+    expected_commands = [
+        "/farm-create",
+        "/farm-dashboard",
+        "/farm-start",
+        "/farm-harvest",
+        "/farm-stop",
+        "/farm-sync",
+        "/farm-stats",
+        "/farm-wipe",
+        "/farm-delete",
+        "/farm-help",
+    ]
+    for command_text in expected_commands:
+        assert command_text in all_help_text, f"Missing {command_text} from help embed"
+
+
 if __name__ == "__main__":
     verify_grow_cycle_math()
     verify_profit_math()
     verify_sqlite_persistence()
-    print("All ROB RUN weed farm timer, profit, and SQLite checks passed.")
+    verify_help_embed()
+    print("All ROB RUN weed farm timer, profit, help, and SQLite checks passed.")
