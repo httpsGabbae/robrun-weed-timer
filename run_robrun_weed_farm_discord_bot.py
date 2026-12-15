@@ -1,6 +1,8 @@
 import asyncio
 import os
 import sqlite3
+import subprocess
+import sys
 import time
 import traceback
 from typing import Literal, Optional
@@ -21,7 +23,7 @@ from build_farm_dashboard_and_buttons import (
     build_farm_dashboard_embed,
     build_farm_help_embed,
     build_ping_target_mention,
-    build_ready_ping_buttons,
+    build_room_ready_ping_buttons,
     build_table_control_buttons,
     build_table_control_embed,
     build_test_alarm_buttons,
@@ -71,6 +73,7 @@ DATABASE_FILE_PATH = resolve_database_file_path()
 initialize_farm_database(DATABASE_FILE_PATH)
 
 DISCORD_INTENTS = discord.Intents.default()
+DISCORD_INTENTS.members = os.getenv("ROBRUN_DISABLE_MEMBERS_INTENT") != "1"
 bot_client = discord.Client(intents=DISCORD_INTENTS)
 slash_command_tree = app_commands.CommandTree(bot_client)
 has_synced_slash_commands = False
@@ -375,14 +378,16 @@ async def handle_room_notoriety_submission(discord_interaction, farm_id, notorie
 
 @slash_command_tree.command(name="farm-create", description="Create a new ROB RUN Grow Room with 1–6 tables and post its dashboard.")
 @app_commands.describe(
-    farm_name="Short unique name for this Grow Room (e.g., Crew Base, Doru Room)",
-    farm_mode="Personal (only you control & get pinged) or Crew (squad shares controls)",
+    farm_name="Short unique name for this Grow Room (e.g., Alex Farm, Crew Base)",
+    assigned_person="Specific @person who owns this room & gets pinged (personal mode: them + admins only)",
+    farm_mode="Personal (assigned person + admins control) or Crew (whole squad shares controls)",
     table_count="How many Grow Tables to start with (1 to 6, you can add/remove anytime)",
-    ping_role="Optional @role to ping on alerts for a shared Crew farm",
+    ping_role="Optional @role to ping on alerts instead of one person (Crew mode)",
 )
 async def slash_farm_create(
     discord_interaction: discord.Interaction,
     farm_name: str,
+    assigned_person: Optional[discord.Member] = None,
     farm_mode: Literal["personal", "crew"] = "personal",
     table_count: app_commands.Range[int, 1, 6] = 1,
     ping_role: Optional[discord.Role] = None,
@@ -396,7 +401,27 @@ async def slash_farm_create(
         await discord_interaction.response.send_message("Farm name must be between 1 and 40 characters.", ephemeral=True)
         return
 
-    ping_role_id = ping_role.id if (farm_mode == "crew" and ping_role is not None) else None
+    if assigned_person is not None and assigned_person.bot:
+        await discord_interaction.response.send_message("Cannot assign a bot account to a Grow Room.", ephemeral=True)
+        return
+
+    if assigned_person is not None and ping_role is not None:
+        await discord_interaction.response.send_message(
+            "Pick either `assigned_person` (personal pings) OR `ping_role` (crew pings), not both.",
+            ephemeral=True,
+        )
+        return
+
+    effective_owner_id = assigned_person.id if assigned_person is not None else discord_interaction.user.id
+    if assigned_person is not None:
+        effective_mode = "personal"
+        ping_role_id = None
+    elif ping_role is not None:
+        effective_mode = "crew"
+        ping_role_id = ping_role.id
+    else:
+        effective_mode = farm_mode
+        ping_role_id = None
 
     try:
         created_farm = create_weed_farm(
@@ -404,8 +429,8 @@ async def slash_farm_create(
             guild_id=discord_interaction.guild_id,
             channel_id=discord_interaction.channel_id,
             farm_name=cleaned_name,
-            farm_mode=farm_mode,
-            owner_user_id=discord_interaction.user.id,
+            farm_mode=effective_mode,
+            owner_user_id=effective_owner_id,
             ping_role_id=ping_role_id,
             initial_table_count=table_count,
         )
@@ -430,6 +455,99 @@ async def slash_farm_create(
             "dashboard_message_id": sent_message.id,
         },
     )
+
+
+@slash_command_tree.command(
+    name="farm-assign",
+    description="Assign a specific @person and/or dedicated #channel to receive alerts for a farm.",
+)
+@app_commands.autocomplete(farm_name=autocomplete_farm_name)
+@app_commands.describe(
+    farm_name="Which farm to update (optional if run in that farm's channel)",
+    assigned_person="Assign this @person as the room owner & ping target (them + server admins control buttons)",
+    alert_channel="Move this farm's alert pings to a specific text channel (e.g., #alex-farm)",
+    ping_role="Or switch alerts to a shared Crew @role instead of one person",
+)
+async def slash_farm_assign(
+    discord_interaction: discord.Interaction,
+    farm_name: Optional[str] = None,
+    assigned_person: Optional[discord.Member] = None,
+    alert_channel: Optional[discord.TextChannel] = None,
+    ping_role: Optional[discord.Role] = None,
+):
+    farm_record = resolve_farm_from_command(
+        discord_interaction.guild_id,
+        discord_interaction.channel_id,
+        discord_interaction.user.id,
+        farm_name,
+    )
+    if farm_record is None:
+        await discord_interaction.response.send_message(
+            "Farm not found. Specify `farm_name` or run this inside that farm's channel.",
+            ephemeral=True,
+        )
+        return
+
+    if not can_user_administer_farm(discord_interaction, farm_record):
+        await discord_interaction.response.send_message(
+            "Only the farm owner or a server admin can assign a person or channel.",
+            ephemeral=True,
+        )
+        return
+
+    if assigned_person is None and alert_channel is None and ping_role is None:
+        await discord_interaction.response.send_message(
+            "Pick at least one option: `assigned_person`, `alert_channel`, or `ping_role`.",
+            ephemeral=True,
+        )
+        return
+
+    if assigned_person is not None and assigned_person.bot:
+        await discord_interaction.response.send_message("Cannot assign a bot account to a Grow Room.", ephemeral=True)
+        return
+
+    if assigned_person is not None and ping_role is not None:
+        await discord_interaction.response.send_message(
+            "Pick either `assigned_person` OR `ping_role`, not both at once.",
+            ephemeral=True,
+        )
+        return
+
+    updated_fields = {}
+    if assigned_person is not None:
+        updated_fields["owner_user_id"] = assigned_person.id
+        updated_fields["farm_mode"] = "personal"
+        updated_fields["ping_role_id"] = None
+    elif ping_role is not None:
+        updated_fields["ping_role_id"] = ping_role.id
+        updated_fields["farm_mode"] = "crew"
+
+    if alert_channel is not None:
+        bot_member = discord_interaction.guild.me if discord_interaction.guild else None
+        if bot_member is not None:
+            channel_permissions = alert_channel.permissions_for(bot_member)
+            if not (channel_permissions.view_channel and channel_permissions.send_messages):
+                await discord_interaction.response.send_message(
+                    f"I don't have permission to send messages in {alert_channel.mention}.",
+                    ephemeral=True,
+                )
+                return
+        updated_fields["channel_id"] = alert_channel.id
+
+    updated_farm = update_farm_fields(DATABASE_FILE_PATH, farm_record["farm_id"], updated_fields)
+    access_note = (
+        "Assigned person + server admins can control its Discord buttons."
+        if updated_farm["farm_mode"] == "personal"
+        else "Shared Crew mode — anyone in the server can control its Discord buttons."
+    )
+    await discord_interaction.response.send_message(
+        f"✅ Updated **{updated_farm['farm_name']}** notifications:\n"
+        f"• **Ping Target:** {build_ping_target_mention(updated_farm)}\n"
+        f"• **Alert Channel:** <#{updated_farm['channel_id']}>\n"
+        f"• **Access:** {access_note}",
+        ephemeral=True,
+    )
+    await refresh_farm_dashboard_message(updated_farm["farm_id"])
 
 
 @slash_command_tree.command(name="farm-dashboard", description="Post (or move) the live button dashboard for a farm in this channel.")
@@ -535,9 +653,9 @@ async def slash_farm_start(
     await refresh_farm_dashboard_message(farm_record["farm_id"])
 
 
-@slash_command_tree.command(name="farm-harvest", description="Log a harvest and restart one table or all ready tables.")
+@slash_command_tree.command(name="farm-harvest", description="Log a harvest and restart one table or sync-restart all tables together.")
 @app_commands.autocomplete(farm_name=autocomplete_farm_name)
-@app_commands.describe(table_number="Optional table number (1–6); leave blank to harvest ready tables (or all if none ready)")
+@app_commands.describe(table_number="Optional table number (1–6); leave blank to harvest & sync-restart all tables together")
 async def slash_farm_harvest(
     discord_interaction: discord.Interaction,
     table_number: Optional[app_commands.Range[int, 1, 6]] = None,
@@ -564,17 +682,13 @@ async def slash_farm_harvest(
             return
         tables_to_harvest = [target_table]
     else:
-        all_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_record["farm_id"])
-        ready_tables = [
-            table for table in all_tables
-            if table["is_timer_running"] and table["timer_ready_at_unix"] and current_unix_time >= table["timer_ready_at_unix"]
-        ]
-        tables_to_harvest = ready_tables if ready_tables else all_tables
+        tables_to_harvest = list_tables_for_farm(DATABASE_FILE_PATH, farm_record["farm_id"])
 
-    harvest_notes = []
+    latest_ready_unix = current_unix_time
     for table_record in tables_to_harvest:
         cycle_seconds, average_payout = compute_table_cycle_and_average_payout(farm_record, table_record)
         next_ready_unix = current_unix_time + cycle_seconds
+        latest_ready_unix = max(latest_ready_unix, next_ready_unix)
         record_table_harvest_and_restart(
             database_file_path=DATABASE_FILE_PATH,
             farm_id=farm_record["farm_id"],
@@ -586,10 +700,15 @@ async def slash_farm_harvest(
             next_ready_unix_time=next_ready_unix,
             estimated_payout=average_payout,
         )
-        harvest_notes.append(f"Table {table_record['table_number']} (next <t:{next_ready_unix}:R>)")
+
+    if len(tables_to_harvest) == 1:
+        summary_label = f"Table {tables_to_harvest[0]['table_number']}"
+    else:
+        summary_label = f"all {len(tables_to_harvest)} tables (synced)"
 
     await discord_interaction.response.send_message(
-        f"🌿 Logged harvest for **{farm_record['farm_name']}**: " + ", ".join(harvest_notes),
+        f"🌿 Logged harvest for **{farm_record['farm_name']}** — {summary_label}! "
+        f"Next full-room ping <t:{latest_ready_unix}:R> (at <t:{latest_ready_unix}:t>).",
     )
     await refresh_farm_dashboard_message(farm_record["farm_id"])
 
@@ -953,16 +1072,14 @@ async def process_room_component_interaction(discord_interaction, action_name, f
         )
         return
 
-    if action_name == "robrun_harvest_all":
+    if action_name in ("robrun_harvest_all", "robrun_harvest_all_from_ping"):
         current_unix_time = int(time.time())
         all_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
-        ready_tables = [
-            table for table in all_tables
-            if table["is_timer_running"] and table["timer_ready_at_unix"] and current_unix_time >= table["timer_ready_at_unix"]
-        ]
-        tables_to_harvest = ready_tables if ready_tables else all_tables
-        for table_record in tables_to_harvest:
+        latest_ready_unix = current_unix_time
+        for table_record in all_tables:
             cycle_seconds, average_payout = compute_table_cycle_and_average_payout(farm_record, table_record)
+            next_ready_unix = current_unix_time + cycle_seconds
+            latest_ready_unix = max(latest_ready_unix, next_ready_unix)
             record_table_harvest_and_restart(
                 database_file_path=DATABASE_FILE_PATH,
                 farm_id=farm_id,
@@ -971,17 +1088,27 @@ async def process_room_component_interaction(discord_interaction, action_name, f
                 harvested_by_user_id=discord_interaction.user.id,
                 harvested_by_name=discord_interaction.user.display_name,
                 current_unix_time=current_unix_time,
-                next_ready_unix_time=current_unix_time + cycle_seconds,
+                next_ready_unix_time=next_ready_unix,
                 estimated_payout=average_payout,
             )
 
-        updated_farm = find_farm_by_id(DATABASE_FILE_PATH, farm_id)
-        updated_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
-        recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_id)
-        await discord_interaction.response.edit_message(
-            embed=build_farm_dashboard_embed(updated_farm, updated_tables, recent_entries),
-            view=build_farm_dashboard_buttons(updated_farm, updated_tables),
-        )
+        if action_name == "robrun_harvest_all_from_ping":
+            await discord_interaction.response.edit_message(
+                content=(
+                    f"✅ **{farm_record['farm_name']}** — all {len(all_tables)} tables harvested & synced by "
+                    f"{discord_interaction.user.mention}. Next ping <t:{latest_ready_unix}:R> (at <t:{latest_ready_unix}:t>)."
+                ),
+                view=None,
+            )
+            await refresh_farm_dashboard_message(farm_id)
+        else:
+            updated_farm = find_farm_by_id(DATABASE_FILE_PATH, farm_id)
+            updated_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+            recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_id)
+            await discord_interaction.response.edit_message(
+                embed=build_farm_dashboard_embed(updated_farm, updated_tables, recent_entries),
+                view=build_farm_dashboard_buttons(updated_farm, updated_tables),
+            )
         return
 
     if action_name == "robrun_start_all":
@@ -1012,7 +1139,7 @@ async def process_room_component_interaction(discord_interaction, action_name, f
         )
         return
 
-    if action_name == "robrun_stop_all":
+    if action_name in ("robrun_stop_all", "robrun_stop_all_from_ping"):
         all_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
         for table_record in all_tables:
             update_table_fields(
@@ -1026,12 +1153,19 @@ async def process_room_component_interaction(discord_interaction, action_name, f
                     "ready_alert_sent": 0,
                 },
             )
-        updated_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
-        recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_id)
-        await discord_interaction.response.edit_message(
-            embed=build_farm_dashboard_embed(farm_record, updated_tables, recent_entries),
-            view=build_farm_dashboard_buttons(farm_record, updated_tables),
-        )
+        if action_name == "robrun_stop_all_from_ping":
+            await discord_interaction.response.edit_message(
+                content=f"⏸️ Stopped all tables on **{farm_record['farm_name']}** (by {discord_interaction.user.mention}).",
+                view=None,
+            )
+            await refresh_farm_dashboard_message(farm_id)
+        else:
+            updated_tables = list_tables_for_farm(DATABASE_FILE_PATH, farm_id)
+            recent_entries = list_recent_harvest_entries(DATABASE_FILE_PATH, farm_id)
+            await discord_interaction.response.edit_message(
+                embed=build_farm_dashboard_embed(farm_record, updated_tables, recent_entries),
+                view=build_farm_dashboard_buttons(farm_record, updated_tables),
+            )
         return
 
     if action_name == "robrun_add_table":
@@ -1313,79 +1447,90 @@ async def check_and_send_farm_timer_alerts():
     try:
         current_unix_time = int(time.time())
         running_tables = list_running_tables_with_farms(DATABASE_FILE_PATH)
+
+        # Group running tables by farm so each Grow Room sends ONE consolidated ping when the last table finishes
+        running_tables_by_farm = {}
+        for table_entry in running_tables:
+            farm_id = table_entry["farm_id"]
+            if farm_id not in running_tables_by_farm:
+                running_tables_by_farm[farm_id] = []
+            running_tables_by_farm[farm_id].append(table_entry)
+
         farms_needing_dashboard_refresh = set()
 
-        for table_entry in running_tables:
-            ready_unix = table_entry["timer_ready_at_unix"]
-            seconds_until_ready = ready_unix - current_unix_time
-            ping_mention = build_ping_target_mention(table_entry)
-            ping_prefix = f"{ping_mention} " if ping_mention.startswith("<@") else ""
-            table_label = f"**{table_entry['farm_name']} — Table {table_entry['table_number']}**"
+        for farm_id, farm_running_tables in running_tables_by_farm.items():
+            farm_meta = farm_running_tables[0]
+            last_ready_unix = max(entry["timer_ready_at_unix"] for entry in farm_running_tables)
+            seconds_until_last_ready = last_ready_unix - current_unix_time
+            table_count = len(farm_running_tables)
 
-            if not table_entry["ready_alert_sent"] and seconds_until_ready <= 0:
-                alert_channel = await fetch_text_channel(table_entry["channel_id"])
+            ping_mention = build_ping_target_mention(farm_meta)
+            ping_prefix = f"{ping_mention} " if ping_mention.startswith("<@") else ""
+            room_scope_label = (
+                f"Table {farm_running_tables[0]['table_number']}"
+                if table_count == 1
+                else f"All {table_count} tables"
+            )
+
+            has_unnotified_ready = any(not entry["ready_alert_sent"] for entry in farm_running_tables)
+            if has_unnotified_ready and seconds_until_last_ready <= 0:
+                alert_channel = await fetch_text_channel(farm_meta["channel_id"])
                 if alert_channel is not None:
                     try:
                         await alert_channel.send(
                             content=(
-                                f"🌿 {ping_prefix}{table_label} is **READY TO HARVEST!**\n"
-                                "Click below once harvested to log it and restart this table's timer."
+                                f"🌿 {ping_prefix}**{farm_meta['farm_name']}** — {room_scope_label} "
+                                f"{'is' if table_count == 1 else 'are'} **READY TO HARVEST!**\n"
+                                "Click **Harvested All (Sync & Restart)** once collected to sync every table for the next cycle."
                             ),
-                            view=build_ready_ping_buttons(table_entry["table_id"], table_entry["table_number"]),
+                            view=build_room_ready_ping_buttons(farm_id),
                         )
                     except discord.Forbidden as permission_error:
-                        capture_and_store_bot_error(
-                            f"alert_ready_forbidden:table_{table_entry['table_id']}",
-                            permission_error,
-                        )
+                        capture_and_store_bot_error(f"alert_ready_forbidden:farm_{farm_id}", permission_error)
                     except discord.HTTPException as send_error:
-                        capture_and_store_bot_error(
-                            f"alert_ready:table_{table_entry['table_id']}",
-                            send_error,
-                        )
+                        capture_and_store_bot_error(f"alert_ready:farm_{farm_id}", send_error)
                         continue
 
-                update_table_fields(
-                    DATABASE_FILE_PATH,
-                    table_entry["table_id"],
-                    {"ready_alert_sent": 1, "five_minute_warning_sent": 1},
-                )
-                farms_needing_dashboard_refresh.add(table_entry["farm_id"])
+                for entry in farm_running_tables:
+                    update_table_fields(
+                        DATABASE_FILE_PATH,
+                        entry["table_id"],
+                        {"ready_alert_sent": 1, "five_minute_warning_sent": 1},
+                    )
+                farms_needing_dashboard_refresh.add(farm_id)
                 continue
 
+            has_unnotified_warning = any(
+                not entry["five_minute_warning_sent"] and not entry["ready_alert_sent"]
+                for entry in farm_running_tables
+            )
             should_send_warning = (
-                bool(table_entry["warning_five_minutes_enabled"])
-                and not table_entry["five_minute_warning_sent"]
-                and not table_entry["ready_alert_sent"]
-                and 0 < seconds_until_ready <= FIVE_MINUTE_WARNING_SECONDS
+                bool(farm_meta["warning_five_minutes_enabled"])
+                and has_unnotified_warning
+                and 0 < seconds_until_last_ready <= FIVE_MINUTE_WARNING_SECONDS
             )
             if should_send_warning:
-                alert_channel = await fetch_text_channel(table_entry["channel_id"])
+                alert_channel = await fetch_text_channel(farm_meta["channel_id"])
                 if alert_channel is not None:
                     try:
                         await alert_channel.send(
                             content=(
-                                f"⏳ {ping_prefix}{table_label} is ready "
-                                f"**<t:{ready_unix}:R>** (at <t:{ready_unix}:t>) — head back to base!"
+                                f"⏳ {ping_prefix}**{farm_meta['farm_name']}** — {room_scope_label} ready "
+                                f"**<t:{last_ready_unix}:R>** (at <t:{last_ready_unix}:t>) — head back to base!"
                             )
                         )
                     except discord.Forbidden as permission_error:
-                        capture_and_store_bot_error(
-                            f"alert_5m_forbidden:table_{table_entry['table_id']}",
-                            permission_error,
-                        )
+                        capture_and_store_bot_error(f"alert_5m_forbidden:farm_{farm_id}", permission_error)
                     except discord.HTTPException as send_error:
-                        capture_and_store_bot_error(
-                            f"alert_5m_warning:table_{table_entry['table_id']}",
-                            send_error,
-                        )
+                        capture_and_store_bot_error(f"alert_5m_warning:farm_{farm_id}", send_error)
                         continue
 
-                update_table_fields(
-                    DATABASE_FILE_PATH,
-                    table_entry["table_id"],
-                    {"five_minute_warning_sent": 1},
-                )
+                for entry in farm_running_tables:
+                    update_table_fields(
+                        DATABASE_FILE_PATH,
+                        entry["table_id"],
+                        {"five_minute_warning_sent": 1},
+                    )
 
         for farm_id in farms_needing_dashboard_refresh:
             await refresh_farm_dashboard_message(farm_id)
@@ -1406,6 +1551,7 @@ async def wait_until_bot_ready_for_alerts():
 def collect_discord_channels_and_roles_for_web():
     channels_list = []
     roles_list = []
+    members_list = []
 
     for guild in bot_client.guilds:
         bot_member = guild.me
@@ -1432,8 +1578,25 @@ def collect_discord_channels_and_roles_for_web():
                     "roleName": role.name,
                 }
             )
+        if bot_client.intents.members:
+            human_members = [member for member in guild.members if not member.bot]
+            human_members.sort(key=lambda member: member.display_name.lower())
+            for member in human_members:
+                members_list.append(
+                    {
+                        "guildId": str(guild.id),
+                        "userId": str(member.id),
+                        "displayName": member.display_name,
+                        "username": member.name,
+                    }
+                )
 
-    return {"channels": channels_list, "roles": roles_list}
+    return {
+        "channels": channels_list,
+        "roles": roles_list,
+        "members": members_list,
+        "membersIntentEnabled": bool(bot_client.intents.members),
+    }
 
 
 async def post_initial_discord_dashboard_for_web_farm(farm_id):
@@ -1535,7 +1698,20 @@ def start_discord_bot():
         raise RuntimeError(
             "Missing DISCORD_BOT_TOKEN environment variable. Copy .env.example to .env and add your bot token."
         )
-    bot_client.run(discord_bot_token)
+    try:
+        bot_client.run(discord_bot_token)
+    except discord.errors.PrivilegedIntentsRequired:
+        # Restart cleanly without Server Members Intent if not toggled on yet in Discord Developer Portal
+        if os.getenv("ROBRUN_DISABLE_MEMBERS_INTENT") == "1":
+            raise
+        print(
+            "[WARN] Server Members Intent is disabled in Discord Developer Portal — "
+            "restarting without member dropdown list. Toggle SERVER MEMBERS INTENT on in Bot settings to populate member pickers on the website."
+        )
+        os.environ["ROBRUN_DISABLE_MEMBERS_INTENT"] = "1"
+        if os.name == "nt":
+            raise SystemExit(subprocess.call([sys.executable] + sys.argv))
+        os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
 if __name__ == "__main__":

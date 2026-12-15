@@ -129,6 +129,10 @@ def serialize_farm_state_payload(database_file_path, farm_record):
         "farmId": farm_record["farm_id"],
         "farmName": farm_record["farm_name"],
         "farmMode": farm_record["farm_mode"],
+        "guildId": str(farm_record["guild_id"]),
+        "channelId": str(farm_record["channel_id"]),
+        "ownerUserId": str(farm_record["owner_user_id"]) if farm_record.get("owner_user_id") else None,
+        "pingRoleId": str(farm_record["ping_role_id"]) if farm_record.get("ping_role_id") else None,
         "formulaMode": farm_record["formula_mode"],
         "warningFiveMinutesEnabled": bool(farm_record["warning_five_minutes_enabled"]),
         "notorietyBonusPercent": float(farm_record["notoriety_bonus_percent"] or 0),
@@ -212,6 +216,10 @@ def build_web_sync_aiohttp_app(
                     "farmId": farm_record["farm_id"],
                     "farmName": farm_record["farm_name"],
                     "farmMode": farm_record["farm_mode"],
+                    "guildId": str(farm_record["guild_id"]),
+                    "channelId": str(farm_record["channel_id"]),
+                    "ownerUserId": str(farm_record["owner_user_id"]) if farm_record.get("owner_user_id") else None,
+                    "pingRoleId": str(farm_record["ping_role_id"]) if farm_record.get("ping_role_id") else None,
                     "tableCount": len(table_records),
                     "totalHarvestCount": int(farm_record["total_harvest_count"] or 0),
                 }
@@ -220,9 +228,24 @@ def build_web_sync_aiohttp_app(
 
     async def handle_list_discord_targets(request):
         if list_discord_targets_callback is None:
-            return web.json_response({"channels": [], "roles": []})
+            return web.json_response({"channels": [], "roles": [], "members": [], "membersIntentEnabled": False})
         targets_payload = list_discord_targets_callback()
-        return web.json_response(targets_payload)
+        return web.json_response(
+            {
+                "channels": targets_payload.get("channels", []),
+                "roles": targets_payload.get("roles", []),
+                "members": targets_payload.get("members", []),
+                "membersIntentEnabled": bool(targets_payload.get("membersIntentEnabled", False)),
+            }
+        )
+
+    def parse_optional_snowflake_id(raw_value, field_label):
+        if raw_value is None or str(raw_value).strip() == "":
+            return None, None
+        cleaned_text = str(raw_value).strip()
+        if not cleaned_text.isdigit() or int(cleaned_text) <= 0:
+            return None, f"Invalid {field_label}. Must be a numeric Discord ID."
+        return int(cleaned_text), None
 
     async def handle_create_farm_from_web(request):
         try:
@@ -239,16 +262,21 @@ def build_web_sync_aiohttp_app(
         except (TypeError, ValueError):
             return web.json_response({"error": "Select a valid Discord channel."}, status=400)
 
-        raw_role_id = payload.get("pingRoleId")
-        ping_role_id = None
-        if raw_role_id is not None and str(raw_role_id).strip() != "":
-            try:
-                ping_role_id = int(raw_role_id)
-            except (TypeError, ValueError):
-                return web.json_response({"error": "Invalid Discord role ID."}, status=400)
+        assigned_user_id, user_id_error = parse_optional_snowflake_id(payload.get("assignedUserId"), "Discord user ID")
+        if user_id_error:
+            return web.json_response({"error": user_id_error}, status=400)
+
+        ping_role_id, role_id_error = parse_optional_snowflake_id(payload.get("pingRoleId"), "Discord role ID")
+        if role_id_error:
+            return web.json_response({"error": role_id_error}, status=400)
+
+        if assigned_user_id is not None and ping_role_id is not None:
+            return web.json_response(
+                {"error": "Pick either an assigned person OR a role to ping, not both."},
+                status=400,
+            )
 
         guild_id = None
-        valid_role_ids = set()
         if list_discord_targets_callback is not None:
             targets_payload = list_discord_targets_callback()
             matched_channel = next(
@@ -268,6 +296,14 @@ def build_web_sync_aiohttp_app(
             }
             if ping_role_id is not None and ping_role_id not in valid_role_ids:
                 return web.json_response({"error": "Selected role does not belong to that server."}, status=400)
+            if assigned_user_id is not None and targets_payload.get("membersIntentEnabled") and targets_payload.get("members"):
+                valid_member_ids = {
+                    int(member["userId"])
+                    for member in targets_payload.get("members", [])
+                    if int(member["guildId"]) == guild_id
+                }
+                if assigned_user_id not in valid_member_ids:
+                    return web.json_response({"error": "Selected person is not in that Discord server."}, status=400)
         else:
             try:
                 guild_id = int(payload.get("guildId", 1))
@@ -279,15 +315,19 @@ def build_web_sync_aiohttp_app(
         if isinstance(raw_tables, list) and len(raw_tables) > 0:
             table_count = max(1, min(MAX_TABLES_PER_FARM, len(raw_tables)))
 
+        effective_farm_mode = "personal" if assigned_user_id is not None else "crew"
+        effective_owner_user_id = assigned_user_id if assigned_user_id is not None else 0
+        effective_ping_role_id = None if assigned_user_id is not None else ping_role_id
+
         try:
             created_farm = create_weed_farm(
                 database_file_path=database_file_path,
                 guild_id=guild_id,
                 channel_id=channel_id,
                 farm_name=cleaned_name,
-                farm_mode="crew",
-                owner_user_id=0,
-                ping_role_id=ping_role_id,
+                farm_mode=effective_farm_mode,
+                owner_user_id=effective_owner_user_id,
+                ping_role_id=effective_ping_role_id,
                 initial_table_count=table_count,
             )
         except sqlite3.IntegrityError:
@@ -507,12 +547,7 @@ def build_web_sync_aiohttp_app(
 
         elif action_name == "harvest_all":
             all_tables = list_tables_for_farm(database_file_path, farm_id)
-            ready_tables = [
-                table for table in all_tables
-                if table["is_timer_running"] and table["timer_ready_at_unix"] and now_unix >= table["timer_ready_at_unix"]
-            ]
-            target_tables = ready_tables if ready_tables else all_tables
-            for table_record in target_tables:
+            for table_record in all_tables:
                 cycle_seconds, avg_payout = compute_table_cycle_and_payout(farm_record, table_record)
                 record_table_harvest_and_restart(
                     database_file_path=database_file_path,
@@ -615,6 +650,90 @@ def build_web_sync_aiohttp_app(
                 if not math.isfinite(bonus_value) or bonus_value < 0 or bonus_value > 500:
                     return web.json_response({"error": "notorietyBonusPercent must be 0..500."}, status=400)
                 updates["notoriety_bonus_percent"] = bonus_value
+            if updates:
+                update_farm_fields(database_file_path, farm_id, updates)
+
+        elif action_name == "set_notification_target":
+            updates = {}
+            target_guild_id = int(farm_record["guild_id"])
+            targets_payload = list_discord_targets_callback() if list_discord_targets_callback is not None else None
+
+            if "channelId" in payload and payload["channelId"] is not None and str(payload["channelId"]).strip() != "":
+                new_channel_id, channel_error = parse_optional_snowflake_id(payload.get("channelId"), "Discord channel ID")
+                if channel_error:
+                    return web.json_response({"error": channel_error}, status=400)
+                if targets_payload is not None:
+                    matched_channel = next(
+                        (
+                            channel
+                            for channel in targets_payload.get("channels", [])
+                            if int(channel["channelId"]) == new_channel_id
+                        ),
+                        None,
+                    )
+                    if matched_channel is None:
+                        return web.json_response(
+                            {"error": "Bot cannot post to that Discord channel. Pick one from the dropdown."},
+                            status=400,
+                        )
+                    target_guild_id = int(matched_channel["guildId"])
+                updates["channel_id"] = new_channel_id
+
+            assigned_user_id, user_id_error = parse_optional_snowflake_id(
+                payload.get("assignedUserId"), "Discord user ID"
+            )
+            if user_id_error:
+                return web.json_response({"error": user_id_error}, status=400)
+
+            ping_role_id, role_id_error = parse_optional_snowflake_id(payload.get("pingRoleId"), "Discord role ID")
+            if role_id_error:
+                return web.json_response({"error": role_id_error}, status=400)
+
+            if assigned_user_id is not None and ping_role_id is not None:
+                return web.json_response(
+                    {"error": "Pick either an assigned person OR a role to ping, not both."},
+                    status=400,
+                )
+
+            if assigned_user_id is not None:
+                if (
+                    targets_payload is not None
+                    and targets_payload.get("membersIntentEnabled")
+                    and targets_payload.get("members")
+                ):
+                    valid_member_ids = {
+                        int(member["userId"])
+                        for member in targets_payload.get("members", [])
+                        if int(member["guildId"]) == target_guild_id
+                    }
+                    if assigned_user_id not in valid_member_ids:
+                        return web.json_response(
+                            {"error": "Selected person is not in that Discord server."},
+                            status=400,
+                        )
+                updates["owner_user_id"] = assigned_user_id
+                updates["farm_mode"] = "personal"
+                updates["ping_role_id"] = None
+            elif ping_role_id is not None:
+                if targets_payload is not None:
+                    valid_role_ids = {
+                        int(role["roleId"])
+                        for role in targets_payload.get("roles", [])
+                        if int(role["guildId"]) == target_guild_id
+                    }
+                    if ping_role_id not in valid_role_ids:
+                        return web.json_response(
+                            {"error": "Selected role does not belong to that server."},
+                            status=400,
+                        )
+                updates["owner_user_id"] = 0
+                updates["farm_mode"] = "crew"
+                updates["ping_role_id"] = ping_role_id
+            elif "assignedUserId" in payload or "pingRoleId" in payload:
+                updates["owner_user_id"] = 0
+                updates["farm_mode"] = "crew"
+                updates["ping_role_id"] = None
+
             if updates:
                 update_farm_fields(database_file_path, farm_id, updates)
 

@@ -137,10 +137,11 @@ def build_farm_dashboard_embed(farm_record, table_records, recent_harvest_entrie
         embed_color = discord.Color.dark_grey()
 
     mode_label = "Shared Crew Farm" if farm_record["farm_mode"] == "crew" else "Personal Farm"
+    channel_tag = f" | **Channel:** <#{farm_record['channel_id']}>" if farm_record.get("channel_id") else ""
     dashboard_embed = discord.Embed(
         title=f"🌿 {farm_record['farm_name']} — ROB RUN Grow Room",
         description=(
-            f"**Mode:** {mode_label} | **Ping Target:** {build_ping_target_mention(farm_record)}\n"
+            f"**Mode:** {mode_label} | **Ping Target:** {build_ping_target_mention(farm_record)}{channel_tag}\n"
             "Pick a table in the dropdown below to toggle boosters (1 max each), Green/Purple/Gold bushes, or timer."
         ),
         color=embed_color,
@@ -262,7 +263,7 @@ def build_farm_dashboard_buttons(farm_record, table_records, current_unix_time=N
             )
         )
 
-    harvest_button_label = f"Harvest Ready ({ready_count})" if ready_count > 0 else "Harvest All Tables"
+    harvest_button_label = f"Harvest All ({ready_count} Ready)" if ready_count > 0 else "Harvest All Tables"
     dashboard_view.add_item(
         discord.ui.Button(
             label=harvest_button_label,
@@ -537,23 +538,23 @@ def build_table_control_buttons(table_record, total_table_count):
     return control_view
 
 
-def build_ready_ping_buttons(table_id, table_number):
+def build_room_ready_ping_buttons(farm_id):
     ping_view = discord.ui.View(timeout=None)
     ping_view.add_item(
         discord.ui.Button(
-            label=f"Harvested Table {table_number} (Restart)",
+            label="Harvested All (Sync & Restart)",
             emoji="🌿",
             style=discord.ButtonStyle.success,
-            custom_id=f"robrun_table_harvest_from_ping:{table_id}",
+            custom_id=f"robrun_harvest_all_from_ping:{farm_id}",
             row=0,
         )
     )
     ping_view.add_item(
         discord.ui.Button(
-            label=f"Stop Table {table_number}",
+            label="Stop All Tables",
             emoji="⏸️",
             style=discord.ButtonStyle.secondary,
-            custom_id=f"robrun_table_stop_from_ping:{table_id}",
+            custom_id=f"robrun_stop_all_from_ping:{farm_id}",
             row=0,
         )
     )
@@ -602,7 +603,8 @@ def build_farm_help_embed():
     help_embed.add_field(
         name="🛠️ Setup & Overview Commands",
         value=(
-            "`/farm-create` — Create a **personal** (`@you`) or **crew** (`@role`) Grow Room with 1–6 tables.\n"
+            "`/farm-create` — Create a Grow Room with 1–6 tables and assign a `@person` (or `@role`).\n"
+            "`/farm-assign` — Assign or change a farm's `@person` ping target and dedicated `#channel`.\n"
             "`/farm-dashboard` — Post or move a farm's interactive dashboard to this channel.\n"
             "`/farm-stats` — View every farm in this server, or detailed table status & history for one farm.\n"
             "`/farm-errors` — View or clear recent bot error logs (server admins only).\n"

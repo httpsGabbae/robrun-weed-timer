@@ -14,7 +14,7 @@ from build_farm_dashboard_and_buttons import (
     build_farm_dashboard_buttons,
     build_farm_dashboard_embed,
     build_farm_help_embed,
-    build_ready_ping_buttons,
+    build_room_ready_ping_buttons,
     build_table_control_buttons,
     build_table_control_embed,
     build_test_alarm_buttons,
@@ -262,6 +262,7 @@ def verify_help_embeds_views_and_modals():
 
     for command_text in (
         "/farm-create",
+        "/farm-assign",
         "/farm-dashboard",
         "/farm-start",
         "/farm-harvest",
@@ -339,7 +340,7 @@ def verify_help_embeds_views_and_modals():
 
         build_farm_dashboard_buttons(sample_farm, sample_tables, current_unix_time=2000)
         build_table_control_buttons(sample_tables[0], len(sample_tables))
-        build_ready_ping_buttons(10, 1)
+        build_room_ready_ping_buttons(1)
         build_test_alarm_buttons()
         build_wipe_confirmation_buttons(1)
 
@@ -375,11 +376,17 @@ def verify_web_sync_api():
             def fake_discord_targets():
                 return {
                     "channels": [
-                        {"guildId": "1", "guildName": "Squad Server", "channelId": "222", "channelName": "weed-farm"}
+                        {"guildId": "1", "guildName": "Squad Server", "channelId": "222", "channelName": "weed-farm"},
+                        {"guildId": "1", "guildName": "Squad Server", "channelId": "444", "channelName": "alex-farm"},
                     ],
                     "roles": [
                         {"guildId": "1", "roleId": "333", "roleName": "Farmers"}
                     ],
+                    "members": [
+                        {"guildId": "1", "userId": "777001", "displayName": "Alex", "username": "alex"},
+                        {"guildId": "1", "userId": "777002", "displayName": "Mike", "username": "mike"},
+                    ],
+                    "membersIntentEnabled": True,
                 }
 
             app = build_web_sync_aiohttp_app(db_path, list_discord_targets_callback=fake_discord_targets)
@@ -475,14 +482,16 @@ def verify_web_sync_api():
                         assert resp.status == 200
                         targets = await resp.json()
                         assert targets["channels"][0]["channelName"] == "weed-farm"
+                        assert targets["membersIntentEnabled"] is True
+                        assert targets["members"][0]["userId"] == "777001"
 
                     async with session.post(
                         f"{base_url}/api/farms",
                         headers=valid_headers,
                         json={
-                            "farmName": "Web Created Room",
-                            "channelId": "222",
-                            "pingRoleId": "333",
+                            "farmName": "Alex Personal Room",
+                            "channelId": "444",
+                            "assignedUserId": "777001",
                             "formulaMode": "time_reduction",
                             "notorietyBonusPercent": 15,
                             "tables": [
@@ -493,11 +502,77 @@ def verify_web_sync_api():
                     ) as resp:
                         assert resp.status == 201
                         created_state = await resp.json()
-                        assert created_state["farmName"] == "Web Created Room"
+                        assert created_state["farmName"] == "Alex Personal Room"
+                        assert created_state["farmMode"] == "personal"
+                        assert created_state["channelId"] == "444"
+                        assert created_state["ownerUserId"] == "777001"
+                        assert created_state["pingRoleId"] is None
                         assert len(created_state["tables"]) == 2
                         assert created_state["tables"][0]["uvLampCount"] == 1
                         assert created_state["tables"][0]["uncommonBushCount"] == 6
                         assert created_state["tables"][1]["legendaryBushCount"] == 6
+
+                        # Reassign farm to Mike and move alerts to channel 222
+                        web_farm_id = created_state["farmId"]
+                        async with session.post(
+                            f"{base_url}/api/farms/{web_farm_id}/action",
+                            headers=valid_headers,
+                            json={
+                                "action": "set_notification_target",
+                                "channelId": "222",
+                                "assignedUserId": "777002",
+                            },
+                        ) as assign_resp:
+                            assert assign_resp.status == 200
+                            reassigned_state = await assign_resp.json()
+                            assert reassigned_state["channelId"] == "222"
+                            assert reassigned_state["ownerUserId"] == "777002"
+                            assert reassigned_state["farmMode"] == "personal"
+
+                        # Reject picking both person and role simultaneously
+                        async with session.post(
+                            f"{base_url}/api/farms/{web_farm_id}/action",
+                            headers=valid_headers,
+                            json={
+                                "action": "set_notification_target",
+                                "assignedUserId": "777002",
+                                "pingRoleId": "333",
+                            },
+                        ) as conflict_resp:
+                            assert conflict_resp.status == 400
+
+                        # Stagger Table 1 (10s left) and Table 2 (20m left), then Harvest All early:
+                        # both tables must restart together at the exact same timestamp so the next alert is unified.
+                        async with session.post(
+                            f"{base_url}/api/farms/{web_farm_id}/action",
+                            headers=valid_headers,
+                            json={"action": "start_table", "tableNumber": 1, "remainingSeconds": 10},
+                        ) as start_one_resp:
+                            assert start_one_resp.status == 200
+                        async with session.post(
+                            f"{base_url}/api/farms/{web_farm_id}/action",
+                            headers=valid_headers,
+                            json={"action": "start_table", "tableNumber": 2, "remainingSeconds": 1200},
+                        ) as start_two_resp:
+                            assert start_two_resp.status == 200
+
+                        async with session.post(
+                            f"{base_url}/api/farms/{web_farm_id}/action",
+                            headers=valid_headers,
+                            json={"action": "harvest_all", "actorName": "SyncTester"},
+                        ) as harvest_all_resp:
+                            assert harvest_all_resp.status == 200
+                            synced_state = await harvest_all_resp.json()
+                            assert synced_state["totalHarvestCount"] == 2
+                            assert len(synced_state["tables"]) == 2
+                            assert synced_state["tables"][0]["isTimerRunning"] is True
+                            assert synced_state["tables"][1]["isTimerRunning"] is True
+                            assert (
+                                synced_state["tables"][0]["timerStartedAtMs"]
+                                == synced_state["tables"][1]["timerStartedAtMs"]
+                            )
+                            assert synced_state["tables"][0]["readyAlertSent"] is False
+                            assert synced_state["tables"][1]["readyAlertSent"] is False
             finally:
                 if previous_passcode is None:
                     os.environ.pop("WEB_SYNC_PASSCODE", None)
