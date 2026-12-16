@@ -25,8 +25,10 @@ from build_farm_dashboard_and_buttons import (
     parse_minutes_input,
 )
 from calculate_grow_cycle_and_profit_estimates import (
+    FIVE_MINUTE_WARNING_SECONDS,
     FORMULA_SPEED_MULTIPLIER,
     FORMULA_TIME_REDUCTION,
+    HARVEST_WARNING_SECONDS,
     calculate_farm_profit_estimates,
     calculate_grow_cycle_seconds,
     format_duration_text,
@@ -57,6 +59,8 @@ from serve_web_sync_api_for_railway import build_web_sync_aiohttp_app
 
 
 def verify_grow_cycle_math():
+    assert HARVEST_WARNING_SECONDS == 60
+    assert FIVE_MINUTE_WARNING_SECONDS == 60
     assert calculate_grow_cycle_seconds(0, 0, 0, FORMULA_TIME_REDUCTION, None) == 3600
     assert calculate_grow_cycle_seconds(1, 0, 0, FORMULA_TIME_REDUCTION, None) == 3168
     assert calculate_grow_cycle_seconds(0, 1, 0, FORMULA_TIME_REDUCTION, None) == 3096
@@ -338,6 +342,9 @@ def verify_help_embeds_views_and_modals():
 
     room_embed = build_farm_dashboard_embed(sample_farm, sample_tables, [], current_unix_time=2000)
     assert all(len(field.value) <= 1024 for field in room_embed.fields)
+    room_embed_text = "\n".join(field.value for field in room_embed.fields)
+    assert "1-Min Harvest Warning" in room_embed_text
+    assert "5-Min" not in room_embed_text
     table_embed = build_table_control_embed(sample_farm, sample_tables[0], current_unix_time=2000)
     assert "45m 36s" in table_embed.description
 
@@ -345,7 +352,10 @@ def verify_help_embeds_views_and_modals():
         async def noop_handler(*unused_args):
             return None
 
-        build_farm_dashboard_buttons(sample_farm, sample_tables, current_unix_time=2000)
+        dashboard_view = build_farm_dashboard_buttons(sample_farm, sample_tables, current_unix_time=2000)
+        button_labels = [getattr(item, "label", "") for item in dashboard_view.children]
+        assert any("1m Warn:" in label for label in button_labels)
+        assert not any("5m Warn:" in label for label in button_labels)
         build_table_control_buttons(sample_tables[0], len(sample_tables))
         build_room_ready_ping_buttons(1)
         build_test_alarm_buttons()
@@ -465,6 +475,28 @@ def verify_web_sync_api():
                         state = await resp.json()
                         assert state["tables"][0]["uncommonBushCount"] == 6
 
+                    # Verify 1-minute (60s) pre-harvest warning threshold:
+                    # 120s remaining keeps warning armed (False), 60s remaining skips immediate warning (True).
+                    async with session.post(
+                        f"{base_url}/api/farms/{farm['farm_id']}/action",
+                        headers=valid_headers,
+                        json={"action": "start_table", "tableNumber": 1, "remainingSeconds": 120},
+                    ) as resp:
+                        assert resp.status == 200
+                        state = await resp.json()
+                        assert state["tables"][0]["isTimerRunning"] is True
+                        assert state["tables"][0]["fiveMinuteWarningSent"] is False
+
+                    async with session.post(
+                        f"{base_url}/api/farms/{farm['farm_id']}/action",
+                        headers=valid_headers,
+                        json={"action": "start_table", "tableNumber": 1, "remainingSeconds": 60},
+                    ) as resp:
+                        assert resp.status == 200
+                        state = await resp.json()
+                        assert state["tables"][0]["isTimerRunning"] is True
+                        assert state["tables"][0]["fiveMinuteWarningSent"] is True
+
                     async with session.post(
                         f"{base_url}/api/farms/{farm['farm_id']}/action",
                         headers=valid_headers,
@@ -473,6 +505,7 @@ def verify_web_sync_api():
                         assert resp.status == 200
                         state = await resp.json()
                         assert state["tables"][0]["isTimerRunning"] is True
+                        assert state["tables"][0]["fiveMinuteWarningSent"] is False
 
                     async with session.post(
                         f"{base_url}/api/farms/{farm['farm_id']}/action",

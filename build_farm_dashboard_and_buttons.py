@@ -166,12 +166,12 @@ def build_farm_dashboard_embed(farm_record, table_records, recent_harvest_entrie
             f"**Total Bushes:** `{total_bushes}` | **Notoriety Bonus:** `{notoriety_text}`\n"
             f"**All-Tables Harvest (2–4 bags):** ${room_min_harvest:,} – ${room_max_harvest:,} (avg **${room_avg_harvest:,}**)\n"
             f"**Combined Est. Hourly (avg):** **${room_avg_hourly:,}/hr**\n"
-            f"**Formula:** `{formula_label}` | **5-Min Heads-Up:** `{warning_label}`"
+            f"**Formula:** `{formula_label}` | **1-Min Harvest Warning:** `{warning_label}`"
         )
     else:
         room_profit_text = (
             "No bushes configured yet — select a table below and click **Bushes (Green/Purple/Gold)**.\n"
-            f"**Formula:** `{formula_label}` | **Notoriety:** `{notoriety_text}` | **5-Min Heads-Up:** `{warning_label}`"
+            f"**Formula:** `{formula_label}` | **Notoriety:** `{notoriety_text}` | **1-Min Harvest Warning:** `{warning_label}`"
         )
 
     dashboard_embed.add_field(
@@ -313,7 +313,7 @@ def build_farm_dashboard_buttons(farm_record, table_records, current_unix_time=N
     )
     dashboard_view.add_item(
         discord.ui.Button(
-            label=f"5m Warn: {'ON' if warning_enabled else 'OFF'}",
+            label=f"1m Warn: {'ON' if warning_enabled else 'OFF'}",
             emoji="🔔",
             style=discord.ButtonStyle.secondary,
             custom_id=f"robrun_toggle_warning:{farm_id}",
@@ -632,7 +632,7 @@ def build_farm_help_embed():
         value=(
             "📋 **Table Dropdown** — Pick Table 1–6 to toggle **1 Fan / 1 Pump / 1 UV**, **Green/Purple/Gold bushes**, custom minutes, or harvest/sync it individually.\n"
             "🌿 **Harvest Ready / All**, ▶️ **Start All**, ⏸️ **Stop All**, ➕ **Add Table** — Fast room-wide actions.\n"
-            "📐 **Formula**, ⭐ **Notoriety %**, 🔔 **5m Warn**, 🧹 **Wipe Reset** — Room-wide settings."
+            "📐 **Formula**, ⭐ **Notoriety %**, 🔔 **1m Warn**, 🧹 **Wipe Reset** — Room-wide settings."
         ),
         inline=False,
     )

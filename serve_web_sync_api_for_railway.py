@@ -8,9 +8,9 @@ from urllib.parse import urlparse
 from aiohttp import web
 
 from calculate_grow_cycle_and_profit_estimates import (
-    FIVE_MINUTE_WARNING_SECONDS,
     FORMULA_SPEED_MULTIPLIER,
     FORMULA_TIME_REDUCTION,
+    HARVEST_WARNING_SECONDS,
     calculate_farm_profit_estimates,
     calculate_grow_cycle_seconds,
     clamp_booster_count,
@@ -403,7 +403,7 @@ def build_web_sync_aiohttp_app(
                                     "is_timer_running": 1,
                                     "timer_started_at_unix": started_unix,
                                     "timer_ready_at_unix": ready_unix,
-                                    "five_minute_warning_sent": 1 if remaining_secs <= FIVE_MINUTE_WARNING_SECONDS else 0,
+                                    "five_minute_warning_sent": 1 if remaining_secs <= HARVEST_WARNING_SECONDS else 0,
                                     "ready_alert_sent": 1 if remaining_secs <= 0 else 0,
                                 }
                             )
@@ -475,7 +475,7 @@ def build_web_sync_aiohttp_app(
                     "is_timer_running": 1,
                     "timer_started_at_unix": now_unix,
                     "timer_ready_at_unix": now_unix + duration_seconds,
-                    "five_minute_warning_sent": 1 if duration_seconds <= FIVE_MINUTE_WARNING_SECONDS else 0,
+                    "five_minute_warning_sent": 1 if duration_seconds <= HARVEST_WARNING_SECONDS else 0,
                     "ready_alert_sent": 0,
                 },
             )
@@ -493,7 +493,7 @@ def build_web_sync_aiohttp_app(
                         "is_timer_running": 1,
                         "timer_started_at_unix": now_unix,
                         "timer_ready_at_unix": now_unix + cycle_seconds,
-                        "five_minute_warning_sent": 1 if cycle_seconds <= FIVE_MINUTE_WARNING_SECONDS else 0,
+                        "five_minute_warning_sent": 1 if cycle_seconds <= HARVEST_WARNING_SECONDS else 0,
                         "ready_alert_sent": 0,
                     },
                 )

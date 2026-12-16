@@ -2,6 +2,8 @@ from contextlib import contextmanager
 import os
 import sqlite3
 
+from calculate_grow_cycle_and_profit_estimates import HARVEST_WARNING_SECONDS
+
 
 MAX_TABLES_PER_FARM = 6
 
@@ -445,7 +447,7 @@ def record_table_harvest_and_restart(
     estimated_payout,
 ):
     remaining_seconds = next_ready_unix_time - current_unix_time
-    skip_five_minute_warning = 1 if remaining_seconds <= 300 else 0
+    skip_harvest_warning = 1 if remaining_seconds <= HARVEST_WARNING_SECONDS else 0
 
     with open_database_connection(database_file_path) as database_connection:
         database_connection.execute(
@@ -488,7 +490,7 @@ def record_table_harvest_and_restart(
             (
                 current_unix_time,
                 next_ready_unix_time,
-                skip_five_minute_warning,
+                skip_harvest_warning,
                 estimated_payout,
                 harvested_by_user_id,
                 harvested_by_name,

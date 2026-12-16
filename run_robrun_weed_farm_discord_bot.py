@@ -32,9 +32,9 @@ from build_farm_dashboard_and_buttons import (
 )
 from serve_web_sync_api_for_railway import build_web_sync_aiohttp_app
 from calculate_grow_cycle_and_profit_estimates import (
-    FIVE_MINUTE_WARNING_SECONDS,
     FORMULA_SPEED_MULTIPLIER,
     FORMULA_TIME_REDUCTION,
+    HARVEST_WARNING_SECONDS,
     MAX_BOOSTERS_PER_TYPE,
     calculate_farm_profit_estimates,
     calculate_grow_cycle_seconds,
@@ -255,7 +255,7 @@ async def handle_table_sync_modal_submission(discord_interaction, table_id, rema
     current_unix_time = int(time.time())
     remaining_seconds = max(1, int(round(remaining_minutes * 60)))
     next_ready_unix = current_unix_time + remaining_seconds
-    skip_five_minute_warning = 1 if remaining_seconds <= FIVE_MINUTE_WARNING_SECONDS else 0
+    skip_harvest_warning = 1 if remaining_seconds <= HARVEST_WARNING_SECONDS else 0
 
     updated_table = update_table_fields(
         DATABASE_FILE_PATH,
@@ -264,7 +264,7 @@ async def handle_table_sync_modal_submission(discord_interaction, table_id, rema
             "is_timer_running": 1,
             "timer_started_at_unix": current_unix_time,
             "timer_ready_at_unix": next_ready_unix,
-            "five_minute_warning_sent": skip_five_minute_warning,
+            "five_minute_warning_sent": skip_harvest_warning,
             "ready_alert_sent": 0,
         },
     )
@@ -631,7 +631,7 @@ async def slash_farm_start(
     for table_record in tables_to_start:
         cycle_seconds, _ = compute_table_cycle_and_average_payout(farm_record, table_record)
         next_ready_unix = current_unix_time + cycle_seconds
-        skip_five_minute_warning = 1 if cycle_seconds <= FIVE_MINUTE_WARNING_SECONDS else 0
+        skip_harvest_warning = 1 if cycle_seconds <= HARVEST_WARNING_SECONDS else 0
         update_table_fields(
             DATABASE_FILE_PATH,
             table_record["table_id"],
@@ -639,7 +639,7 @@ async def slash_farm_start(
                 "is_timer_running": 1,
                 "timer_started_at_unix": current_unix_time,
                 "timer_ready_at_unix": next_ready_unix,
-                "five_minute_warning_sent": skip_five_minute_warning,
+                "five_minute_warning_sent": skip_harvest_warning,
                 "ready_alert_sent": 0,
             },
         )
@@ -1120,7 +1120,7 @@ async def process_room_component_interaction(discord_interaction, action_name, f
         for table_record in tables_to_start:
             cycle_seconds, _ = compute_table_cycle_and_average_payout(farm_record, table_record)
             next_ready_unix = current_unix_time + cycle_seconds
-            skip_five_minute_warning = 1 if cycle_seconds <= FIVE_MINUTE_WARNING_SECONDS else 0
+            skip_harvest_warning = 1 if cycle_seconds <= HARVEST_WARNING_SECONDS else 0
             update_table_fields(
                 DATABASE_FILE_PATH,
                 table_record["table_id"],
@@ -1128,7 +1128,7 @@ async def process_room_component_interaction(discord_interaction, action_name, f
                     "is_timer_running": 1,
                     "timer_started_at_unix": current_unix_time,
                     "timer_ready_at_unix": next_ready_unix,
-                    "five_minute_warning_sent": skip_five_minute_warning,
+                    "five_minute_warning_sent": skip_harvest_warning,
                     "ready_alert_sent": 0,
                 },
             )
@@ -1306,7 +1306,7 @@ async def process_table_button_interaction(discord_interaction, action_name, tab
         cycle_seconds, _ = compute_table_cycle_and_average_payout(farm_record, table_record)
         current_unix_time = int(time.time())
         next_ready_unix = current_unix_time + cycle_seconds
-        skip_five_minute_warning = 1 if cycle_seconds <= FIVE_MINUTE_WARNING_SECONDS else 0
+        skip_harvest_warning = 1 if cycle_seconds <= HARVEST_WARNING_SECONDS else 0
 
         updated_table = update_table_fields(
             DATABASE_FILE_PATH,
@@ -1315,7 +1315,7 @@ async def process_table_button_interaction(discord_interaction, action_name, tab
                 "is_timer_running": 1,
                 "timer_started_at_unix": current_unix_time,
                 "timer_ready_at_unix": next_ready_unix,
-                "five_minute_warning_sent": skip_five_minute_warning,
+                "five_minute_warning_sent": skip_harvest_warning,
                 "ready_alert_sent": 0,
             },
         )
@@ -1488,14 +1488,14 @@ async def check_and_send_farm_timer_alerts():
                 try:
                     await alert_channel.send(
                         content=(
-                            f"🌿 {ping_prefix}**{farm_meta['farm_name']}** — {room_scope_label} "
-                            f"{'is' if table_count == 1 else 'are'} **READY TO HARVEST!**\n"
+                            f"🌿 {ping_prefix}**{farm_meta['farm_name']}** — **FINAL HARVEST:** {room_scope_label} "
+                            f"{'is' if table_count == 1 else 'are'} **READY TO HARVEST NOW!**\n"
                             "Click **Harvested All (Sync & Restart)** once collected to sync every table for the next cycle."
                         ),
                         view=build_room_ready_ping_buttons(farm_id),
                     )
                     print(
-                        f"[ALERT] Sent ready ping for farm #{farm_id} ({farm_meta['farm_name']}) "
+                        f"[ALERT] Sent final harvest ping for farm #{farm_id} ({farm_meta['farm_name']}) "
                         f"to channel {farm_meta['channel_id']}."
                     )
                 except discord.Forbidden as permission_error:
@@ -1520,13 +1520,13 @@ async def check_and_send_farm_timer_alerts():
             should_send_warning = (
                 bool(farm_meta["warning_five_minutes_enabled"])
                 and has_unnotified_warning
-                and 0 < seconds_until_last_ready <= FIVE_MINUTE_WARNING_SECONDS
+                and 0 < seconds_until_last_ready <= HARVEST_WARNING_SECONDS
             )
             if should_send_warning:
                 alert_channel = await fetch_text_channel(farm_meta["channel_id"])
                 if alert_channel is None:
                     capture_and_store_bot_error(
-                        f"alert_5m_channel_missing:farm_{farm_id}",
+                        f"alert_1m_channel_missing:farm_{farm_id}",
                         RuntimeError(
                             f"Could not access Discord channel {farm_meta['channel_id']} for farm '{farm_meta['farm_name']}'."
                         ),
@@ -1536,18 +1536,18 @@ async def check_and_send_farm_timer_alerts():
                 try:
                     await alert_channel.send(
                         content=(
-                            f"⏳ {ping_prefix}**{farm_meta['farm_name']}** — {room_scope_label} ready "
-                            f"**<t:{last_ready_unix}:R>** (at <t:{last_ready_unix}:t>) — head back to base!"
+                            f"⏳ {ping_prefix}**{farm_meta['farm_name']}** — **1-Minute Warning to Harvest:** "
+                            f"{room_scope_label} ready **<t:{last_ready_unix}:R>** (at <t:{last_ready_unix}:t>) — get ready to harvest!"
                         )
                     )
                     print(
-                        f"[ALERT] Sent 5-minute warning for farm #{farm_id} ({farm_meta['farm_name']}) "
+                        f"[ALERT] Sent 1-minute harvest warning for farm #{farm_id} ({farm_meta['farm_name']}) "
                         f"to channel {farm_meta['channel_id']}."
                     )
                 except discord.Forbidden as permission_error:
-                    capture_and_store_bot_error(f"alert_5m_forbidden:farm_{farm_id}", permission_error)
+                    capture_and_store_bot_error(f"alert_1m_forbidden:farm_{farm_id}", permission_error)
                 except discord.HTTPException as send_error:
-                    capture_and_store_bot_error(f"alert_5m_warning:farm_{farm_id}", send_error)
+                    capture_and_store_bot_error(f"alert_1m_warning:farm_{farm_id}", send_error)
                     continue
 
                 for entry in farm_running_tables:
