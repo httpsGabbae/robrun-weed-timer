@@ -1793,6 +1793,14 @@ async def on_ready():
         finally:
             is_syncing_slash_commands = False
 
+    if bot_client.intents.members:
+        for connected_guild in bot_client.guilds:
+            if not connected_guild.chunked:
+                try:
+                    await connected_guild.chunk(cache=True)
+                except Exception as chunk_error:
+                    capture_and_store_bot_error(f"guild_chunk:{connected_guild.id}", chunk_error)
+
     if not check_and_send_farm_timer_alerts.is_running():
         check_and_send_farm_timer_alerts.start()
 
