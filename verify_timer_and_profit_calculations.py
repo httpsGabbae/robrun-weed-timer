@@ -2,6 +2,7 @@ import asyncio
 import os
 import sqlite3
 import tempfile
+import time
 from types import SimpleNamespace
 
 from aiohttp import ClientSession, web
@@ -627,6 +628,81 @@ def verify_web_sync_api():
     asyncio.run(run_api_checks())
 
 
+def verify_nonblocking_coalesced_farm_refresh():
+    async def run_coalescing_checks():
+        with tempfile.TemporaryDirectory() as temp_folder:
+            db_path = os.path.join(temp_folder, "coalesce_test.sqlite3")
+            initialize_farm_database(db_path)
+            farm = create_weed_farm(
+                database_file_path=db_path,
+                guild_id=1,
+                channel_id=2,
+                farm_name="Speed Base",
+                farm_mode="crew",
+                owner_user_id=3,
+                initial_table_count=1,
+            )
+
+            refresh_invocations = []
+
+            async def slow_discord_refresh(refreshed_farm_id):
+                refresh_invocations.append(refreshed_farm_id)
+                await asyncio.sleep(0.35)
+
+            app = build_web_sync_aiohttp_app(
+                db_path,
+                on_farm_updated_callback=slow_discord_refresh,
+            )
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            bound_port = site._server.sockets[0].getsockname()[1]
+            base_url = f"http://127.0.0.1:{bound_port}"
+
+            previous_passcode = os.environ.get("WEB_SYNC_PASSCODE")
+            try:
+                os.environ["WEB_SYNC_PASSCODE"] = "fast-bush-secret"
+                headers = {"Authorization": "Bearer fast-bush-secret"}
+                async with ClientSession() as session:
+                    started_at = time.monotonic()
+                    for count in range(1, 5):
+                        async with session.post(
+                            f"{base_url}/api/farms/{farm['farm_id']}/action",
+                            headers=headers,
+                            json={
+                                "action": "set_table_bushes",
+                                "tableNumber": 1,
+                                "uncommonBushCount": count,
+                                "epicBushCount": 0,
+                                "legendaryBushCount": 0,
+                            },
+                        ) as resp:
+                            assert resp.status == 200
+                            payload = await resp.json()
+                            assert payload["tables"][0]["uncommonBushCount"] == count
+                    elapsed_seconds = time.monotonic() - started_at
+                    assert elapsed_seconds < 0.3, (
+                        f"4 rapid set_table_bushes calls took {elapsed_seconds:.3f}s; "
+                        "HTTP response must not block on slow Discord refresh callback"
+                    )
+
+                    # Allow background coalesced refresh loop to finish
+                    await asyncio.sleep(0.85)
+                    assert 1 <= len(refresh_invocations) <= 2, (
+                        f"Expected 1-2 coalesced Discord refreshes for 4 rapid updates, got {len(refresh_invocations)}"
+                    )
+                    assert all(fid == farm["farm_id"] for fid in refresh_invocations)
+            finally:
+                if previous_passcode is None:
+                    os.environ.pop("WEB_SYNC_PASSCODE", None)
+                else:
+                    os.environ["WEB_SYNC_PASSCODE"] = previous_passcode
+                await runner.cleanup()
+
+    asyncio.run(run_coalescing_checks())
+
+
 def verify_slash_command_registration_and_startup_sync():
     registered_commands = slash_command_tree.get_commands()
     registered_command_names = [command.name for command in registered_commands]
@@ -851,5 +927,6 @@ if __name__ == "__main__":
     verify_sqlite_per_table_persistence_and_migration()
     verify_help_embeds_views_and_modals()
     verify_web_sync_api()
+    verify_nonblocking_coalesced_farm_refresh()
     verify_slash_command_registration_and_startup_sync()
     print("All ROB RUN per-table timer, profit, migration, help, modal, API, slash sync, and SQLite checks passed.")

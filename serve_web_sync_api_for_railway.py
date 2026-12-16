@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import math
 import os
@@ -202,6 +203,48 @@ def build_web_sync_aiohttp_app(
         return response
 
     web_app = web.Application(middlewares=[cors_and_auth_middleware])
+
+    active_refresh_tasks_by_farm = {}
+    farms_marked_dirty_for_refresh = set()
+
+    async def run_coalesced_farm_refresh_loop(farm_id):
+        try:
+            while True:
+                farms_marked_dirty_for_refresh.discard(farm_id)
+                try:
+                    await on_farm_updated_callback(farm_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as refresh_error:
+                    print(
+                        f"[WEB API] Background Discord dashboard refresh failed for farm #{farm_id}: {refresh_error}"
+                    )
+                if farm_id not in farms_marked_dirty_for_refresh:
+                    break
+        finally:
+            active_refresh_tasks_by_farm.pop(farm_id, None)
+
+    def schedule_background_farm_refresh(farm_id):
+        if on_farm_updated_callback is None:
+            return
+        farms_marked_dirty_for_refresh.add(farm_id)
+        existing_task = active_refresh_tasks_by_farm.get(farm_id)
+        if existing_task is None or existing_task.done():
+            active_refresh_tasks_by_farm[farm_id] = asyncio.create_task(
+                run_coalesced_farm_refresh_loop(farm_id)
+            )
+
+    async def cancel_pending_refresh_tasks_on_cleanup(app_instance):
+        pending_tasks = list(active_refresh_tasks_by_farm.values())
+        for task in pending_tasks:
+            if not task.done():
+                task.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+        active_refresh_tasks_by_farm.clear()
+        farms_marked_dirty_for_refresh.clear()
+
+    web_app.on_cleanup.append(cancel_pending_refresh_tasks_on_cleanup)
 
     async def handle_health_check(request):
         return web.json_response({"status": "ok"})
@@ -748,7 +791,7 @@ def build_web_sync_aiohttp_app(
             return web.json_response({"error": f"Unknown action '{action_name}'."}, status=400)
 
         if on_farm_updated_callback is not None and action_name != "test_alarm":
-            await on_farm_updated_callback(farm_id)
+            schedule_background_farm_refresh(farm_id)
 
         refreshed_farm = find_farm_by_id(database_file_path, farm_id)
         return web.json_response(serialize_farm_state_payload(database_file_path, refreshed_farm))

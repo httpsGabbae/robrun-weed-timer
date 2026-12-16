@@ -86,7 +86,7 @@ def initialize_farm_database(database_file_path):
                 farm_mode TEXT NOT NULL DEFAULT 'personal',
                 owner_user_id INTEGER NOT NULL,
                 ping_role_id INTEGER,
-                formula_mode TEXT NOT NULL DEFAULT 'time_reduction',
+                formula_mode TEXT NOT NULL DEFAULT 'speed_multiplier',
                 warning_five_minutes_enabled INTEGER NOT NULL DEFAULT 1,
                 notoriety_bonus_percent REAL NOT NULL DEFAULT 0,
                 dashboard_channel_id INTEGER,
