@@ -1476,21 +1476,33 @@ async def check_and_send_farm_timer_alerts():
             has_unnotified_ready = any(not entry["ready_alert_sent"] for entry in farm_running_tables)
             if has_unnotified_ready and seconds_until_last_ready <= 0:
                 alert_channel = await fetch_text_channel(farm_meta["channel_id"])
-                if alert_channel is not None:
-                    try:
-                        await alert_channel.send(
-                            content=(
-                                f"🌿 {ping_prefix}**{farm_meta['farm_name']}** — {room_scope_label} "
-                                f"{'is' if table_count == 1 else 'are'} **READY TO HARVEST!**\n"
-                                "Click **Harvested All (Sync & Restart)** once collected to sync every table for the next cycle."
-                            ),
-                            view=build_room_ready_ping_buttons(farm_id),
-                        )
-                    except discord.Forbidden as permission_error:
-                        capture_and_store_bot_error(f"alert_ready_forbidden:farm_{farm_id}", permission_error)
-                    except discord.HTTPException as send_error:
-                        capture_and_store_bot_error(f"alert_ready:farm_{farm_id}", send_error)
-                        continue
+                if alert_channel is None:
+                    capture_and_store_bot_error(
+                        f"alert_ready_channel_missing:farm_{farm_id}",
+                        RuntimeError(
+                            f"Could not access Discord channel {farm_meta['channel_id']} for farm '{farm_meta['farm_name']}'."
+                        ),
+                    )
+                    continue
+
+                try:
+                    await alert_channel.send(
+                        content=(
+                            f"🌿 {ping_prefix}**{farm_meta['farm_name']}** — {room_scope_label} "
+                            f"{'is' if table_count == 1 else 'are'} **READY TO HARVEST!**\n"
+                            "Click **Harvested All (Sync & Restart)** once collected to sync every table for the next cycle."
+                        ),
+                        view=build_room_ready_ping_buttons(farm_id),
+                    )
+                    print(
+                        f"[ALERT] Sent ready ping for farm #{farm_id} ({farm_meta['farm_name']}) "
+                        f"to channel {farm_meta['channel_id']}."
+                    )
+                except discord.Forbidden as permission_error:
+                    capture_and_store_bot_error(f"alert_ready_forbidden:farm_{farm_id}", permission_error)
+                except discord.HTTPException as send_error:
+                    capture_and_store_bot_error(f"alert_ready:farm_{farm_id}", send_error)
+                    continue
 
                 for entry in farm_running_tables:
                     update_table_fields(
@@ -1512,19 +1524,31 @@ async def check_and_send_farm_timer_alerts():
             )
             if should_send_warning:
                 alert_channel = await fetch_text_channel(farm_meta["channel_id"])
-                if alert_channel is not None:
-                    try:
-                        await alert_channel.send(
-                            content=(
-                                f"⏳ {ping_prefix}**{farm_meta['farm_name']}** — {room_scope_label} ready "
-                                f"**<t:{last_ready_unix}:R>** (at <t:{last_ready_unix}:t>) — head back to base!"
-                            )
+                if alert_channel is None:
+                    capture_and_store_bot_error(
+                        f"alert_5m_channel_missing:farm_{farm_id}",
+                        RuntimeError(
+                            f"Could not access Discord channel {farm_meta['channel_id']} for farm '{farm_meta['farm_name']}'."
+                        ),
+                    )
+                    continue
+
+                try:
+                    await alert_channel.send(
+                        content=(
+                            f"⏳ {ping_prefix}**{farm_meta['farm_name']}** — {room_scope_label} ready "
+                            f"**<t:{last_ready_unix}:R>** (at <t:{last_ready_unix}:t>) — head back to base!"
                         )
-                    except discord.Forbidden as permission_error:
-                        capture_and_store_bot_error(f"alert_5m_forbidden:farm_{farm_id}", permission_error)
-                    except discord.HTTPException as send_error:
-                        capture_and_store_bot_error(f"alert_5m_warning:farm_{farm_id}", send_error)
-                        continue
+                    )
+                    print(
+                        f"[ALERT] Sent 5-minute warning for farm #{farm_id} ({farm_meta['farm_name']}) "
+                        f"to channel {farm_meta['channel_id']}."
+                    )
+                except discord.Forbidden as permission_error:
+                    capture_and_store_bot_error(f"alert_5m_forbidden:farm_{farm_id}", permission_error)
+                except discord.HTTPException as send_error:
+                    capture_and_store_bot_error(f"alert_5m_warning:farm_{farm_id}", send_error)
+                    continue
 
                 for entry in farm_running_tables:
                     update_table_fields(
