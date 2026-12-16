@@ -495,6 +495,7 @@ def build_web_sync_aiohttp_app(
         actor_name = str(payload.get("actorName", "Web Dashboard")).strip()[:32] or "Web Dashboard"
         now_unix = int(time.time())
 
+        test_alarm_delivery = None
         if action_name == "start_table":
             table_record = find_table_by_number(database_file_path, farm_id, payload.get("tableNumber", 1))
             if table_record is None:
@@ -786,7 +787,7 @@ def build_web_sync_aiohttp_app(
         elif action_name == "test_alarm":
             if on_test_alarm_callback is not None:
                 try:
-                    await on_test_alarm_callback(farm_record, actor_name)
+                    test_alarm_delivery = await on_test_alarm_callback(farm_record, actor_name)
                 except Exception as alarm_error:
                     return web.json_response(
                         {"error": f"Discord notification failed: {alarm_error}"},
@@ -800,7 +801,10 @@ def build_web_sync_aiohttp_app(
             schedule_background_farm_refresh(farm_id)
 
         refreshed_farm = find_farm_by_id(database_file_path, farm_id)
-        return web.json_response(serialize_farm_state_payload(database_file_path, refreshed_farm))
+        response_payload = serialize_farm_state_payload(database_file_path, refreshed_farm)
+        if isinstance(test_alarm_delivery, dict):
+            response_payload["testAlarmDelivery"] = test_alarm_delivery
+        return web.json_response(response_payload)
 
     web_app.router.add_get("/health", handle_health_check)
     web_app.router.add_get("/api/discord-targets", handle_list_discord_targets)

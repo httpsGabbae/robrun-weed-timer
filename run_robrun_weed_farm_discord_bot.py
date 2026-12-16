@@ -961,6 +961,7 @@ async def deliver_delayed_test_alarm(channel_id, delay_seconds, ping_mention, tr
                 f"🧪 **[TEST ALARM]** 🌿 {ping_mention} Harvest notification test succeeded!\n"
                 f"Triggered by {triggered_by_mention} ({delay_seconds}s test delay — no real farm timers or stats were changed)."
             ),
+            allowed_mentions=discord.AllowedMentions(users=True, roles=True),
             view=build_test_alarm_buttons(),
         )
     except Exception as test_error:
@@ -1492,6 +1493,7 @@ async def check_and_send_farm_timer_alerts():
                             f"{'is' if table_count == 1 else 'are'} **READY TO HARVEST NOW!**\n"
                             "Click **Harvested All (Sync & Restart)** once collected to sync every table for the next cycle."
                         ),
+                        allowed_mentions=discord.AllowedMentions(users=True, roles=True),
                         view=build_room_ready_ping_buttons(farm_id),
                     )
                     print(
@@ -1538,7 +1540,8 @@ async def check_and_send_farm_timer_alerts():
                         content=(
                             f"⏳ {ping_prefix}**{farm_meta['farm_name']}** — **1-Minute Warning to Harvest:** "
                             f"{room_scope_label} ready **<t:{last_ready_unix}:R>** (at <t:{last_ready_unix}:t>) — get ready to harvest!"
-                        )
+                        ),
+                        allowed_mentions=discord.AllowedMentions(users=True, roles=True),
                     )
                     print(
                         f"[ALERT] Sent 1-minute harvest warning for farm #{farm_id} ({farm_meta['farm_name']}) "
@@ -1654,14 +1657,22 @@ async def trigger_web_test_alarm_in_discord(farm_record, actor_name):
     if alert_channel is None:
         raise RuntimeError(f"Could not access Discord channel {farm_record['channel_id']} for test alarm.")
     ping_mention = build_ping_target_mention(farm_record)
-    ping_prefix = f"{ping_mention} " if ping_mention.startswith("<@") else ""
+    has_ping_target = ping_mention.startswith("<@")
+    ping_prefix = f"{ping_mention} " if has_ping_target else ""
     await alert_channel.send(
         content=(
             f"🧪 **[WEB TEST ALARM]** 🌿 {ping_prefix}**{farm_record['farm_name']}** "
             f"live Railway website sync is connected! (Triggered from website by {actor_name})"
         ),
+        allowed_mentions=discord.AllowedMentions(users=True, roles=True),
         view=build_test_alarm_buttons(),
     )
+    return {
+        "channelId": str(alert_channel.id),
+        "channelName": getattr(alert_channel, "name", str(alert_channel.id)),
+        "pingMention": ping_mention,
+        "hasPingTarget": has_ping_target,
+    }
 
 
 async def ensure_web_sync_server_running():
