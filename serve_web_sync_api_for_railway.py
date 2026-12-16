@@ -785,7 +785,13 @@ def build_web_sync_aiohttp_app(
 
         elif action_name == "test_alarm":
             if on_test_alarm_callback is not None:
-                await on_test_alarm_callback(farm_record, actor_name)
+                try:
+                    await on_test_alarm_callback(farm_record, actor_name)
+                except Exception as alarm_error:
+                    return web.json_response(
+                        {"error": f"Discord notification failed: {alarm_error}"},
+                        status=502,
+                    )
 
         else:
             return web.json_response({"error": f"Unknown action '{action_name}'."}, status=400)
