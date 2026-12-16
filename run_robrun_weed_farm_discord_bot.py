@@ -77,6 +77,7 @@ DISCORD_INTENTS.members = os.getenv("ROBRUN_DISABLE_MEMBERS_INTENT") != "1"
 bot_client = discord.Client(intents=DISCORD_INTENTS)
 slash_command_tree = app_commands.CommandTree(bot_client)
 has_synced_slash_commands = False
+is_syncing_slash_commands = False
 web_sync_runner = None
 
 
@@ -1661,30 +1662,101 @@ async def ensure_web_sync_server_running():
     print(f"Web sync API listening on 0.0.0.0:{listen_port} | Passcode configured: {passcode_ready}")
 
 
+async def sync_slash_commands_on_startup(
+    command_tree,
+    connected_guilds,
+    configured_guild_id_text,
+    error_reporter=None,
+):
+    saved_global_commands = list(command_tree.get_commands())
+    if not saved_global_commands:
+        return False
+
+    cleaned_guild_id_text = (configured_guild_id_text or "").strip()
+
+    if cleaned_guild_id_text and cleaned_guild_id_text.isascii() and cleaned_guild_id_text.isdigit():
+        target_guild_id = int(cleaned_guild_id_text)
+        if target_guild_id > 0:
+            target_guild = discord.Object(id=target_guild_id)
+
+            command_tree.clear_commands(guild=target_guild)
+            command_tree.copy_global_to(guild=target_guild)
+            try:
+                await command_tree.sync(guild=target_guild)
+            except (discord.Forbidden, discord.HTTPException) as guild_sync_error:
+                if error_reporter is not None:
+                    error_reporter(f"startup:sync_guild_commands:{target_guild_id}", guild_sync_error)
+                return False
+
+            # Clear stale global commands so Discord does not show both global and guild copies.
+            did_clear_global_commands = True
+            command_tree.clear_commands(guild=None)
+            try:
+                await command_tree.sync()
+            except (discord.Forbidden, discord.HTTPException) as global_clear_error:
+                did_clear_global_commands = False
+                if error_reporter is not None:
+                    error_reporter("startup:clear_global_commands", global_clear_error)
+            finally:
+                for global_command in saved_global_commands:
+                    command_tree.add_command(global_command, override=True)
+
+            if did_clear_global_commands:
+                print(f"Synced slash commands to guild {target_guild_id} and cleared stale global commands.")
+            else:
+                print(f"Synced slash commands to guild {target_guild_id} (failed to clear stale global commands).")
+            return did_clear_global_commands
+
+    if cleaned_guild_id_text and error_reporter is not None:
+        error_reporter(
+            "startup:DISCORD_GUILD_ID",
+            ValueError(
+                f"DISCORD_GUILD_ID must be a numeric Server ID, got '{cleaned_guild_id_text}'. "
+                "Falling back to global sync."
+            ),
+        )
+
+    try:
+        await command_tree.sync()
+    except (discord.Forbidden, discord.HTTPException) as global_sync_error:
+        if error_reporter is not None:
+            error_reporter("startup:sync_global_commands", global_sync_error)
+        return False
+
+    # Clear stale guild-scoped commands from connected servers so switching to global mode avoids duplicates.
+    all_guilds_cleared = True
+    for connected_guild in connected_guilds:
+        command_tree.clear_commands(guild=connected_guild)
+        try:
+            await command_tree.sync(guild=connected_guild)
+        except (discord.Forbidden, discord.HTTPException) as guild_clear_error:
+            all_guilds_cleared = False
+            if error_reporter is not None:
+                error_reporter(f"startup:clear_guild_commands:{connected_guild.id}", guild_clear_error)
+
+    if cleaned_guild_id_text:
+        print("Synced global slash commands and cleared stale guild commands (DISCORD_GUILD_ID was non-numeric).")
+    else:
+        print("Synced global slash commands and cleared stale guild commands.")
+    return all_guilds_cleared
+
+
 @bot_client.event
 async def on_ready():
-    global has_synced_slash_commands
+    global has_synced_slash_commands, is_syncing_slash_commands
     await ensure_web_sync_server_running()
 
-    if not has_synced_slash_commands:
-        target_guild_id_text = os.getenv("DISCORD_GUILD_ID", "").strip()
-        if target_guild_id_text:
-            if target_guild_id_text.isdigit():
-                target_guild = discord.Object(id=int(target_guild_id_text))
-                slash_command_tree.copy_global_to(guild=target_guild)
-                await slash_command_tree.sync(guild=target_guild)
-                print(f"Synced slash commands to guild {target_guild_id_text}.")
-            else:
-                capture_and_store_bot_error(
-                    "startup:DISCORD_GUILD_ID",
-                    ValueError(f"DISCORD_GUILD_ID must be a numeric Server ID, got '{target_guild_id_text}'. Falling back to global sync."),
-                )
-                await slash_command_tree.sync()
-                print("Synced global slash commands (DISCORD_GUILD_ID was non-numeric).")
-        else:
-            await slash_command_tree.sync()
-            print("Synced global slash commands.")
-        has_synced_slash_commands = True
+    if not has_synced_slash_commands and not is_syncing_slash_commands:
+        is_syncing_slash_commands = True
+        try:
+            has_synced_slash_commands = await sync_slash_commands_on_startup(
+                command_tree=slash_command_tree,
+                connected_guilds=bot_client.guilds,
+                configured_guild_id_text=os.getenv("DISCORD_GUILD_ID", ""),
+                error_reporter=capture_and_store_bot_error,
+            )
+        finally:
+            is_syncing_slash_commands = False
 
     if not check_and_send_farm_timer_alerts.is_running():
         check_and_send_farm_timer_alerts.start()

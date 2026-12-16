@@ -2,8 +2,11 @@ import asyncio
 import os
 import sqlite3
 import tempfile
+from types import SimpleNamespace
 
 from aiohttp import ClientSession, web
+import discord
+from discord import app_commands
 
 from build_farm_dashboard_and_buttons import (
     CustomTableCycleMinutesModal,
@@ -45,6 +48,10 @@ from manage_farm_timer_sqlite_database import (
     record_table_harvest_and_restart,
     reset_farm_stats_for_wipe,
     update_table_fields,
+)
+from run_robrun_weed_farm_discord_bot import (
+    slash_command_tree,
+    sync_slash_commands_on_startup,
 )
 from serve_web_sync_api_for_railway import build_web_sync_aiohttp_app
 
@@ -587,10 +594,229 @@ def verify_web_sync_api():
     asyncio.run(run_api_checks())
 
 
+def verify_slash_command_registration_and_startup_sync():
+    registered_commands = slash_command_tree.get_commands()
+    registered_command_names = [command.name for command in registered_commands]
+    assert len(registered_command_names) == len(set(registered_command_names)), (
+        f"Duplicate slash command names found: {registered_command_names}"
+    )
+    assert len(registered_command_names) == 13
+
+    help_embed = build_farm_help_embed()
+    all_help_text = (help_embed.description or "") + "\n" + "\n".join(
+        field.value for field in help_embed.fields
+    )
+    for command_name in registered_command_names:
+        assert f"/{command_name}" in all_help_text, f"Command /{command_name} missing from help embed"
+
+    expected_autocomplete_map = {
+        command.name: {parameter.name: parameter.autocomplete for parameter in command.parameters}
+        for command in registered_commands
+    }
+
+    async def run_startup_sync_checks():
+        recorded_http_calls = []
+        fail_global_sync_error = None
+        forbidden_guild_ids = set()
+
+        class FakeCommandSyncHttp:
+            async def bulk_upsert_global_commands(self, application_id, payload):
+                recorded_http_calls.append(("global", None, [item["name"] for item in payload]))
+                if fail_global_sync_error is not None:
+                    raise fail_global_sync_error
+                return []
+
+            async def bulk_upsert_guild_commands(self, application_id, guild_id, payload):
+                recorded_http_calls.append(("guild", guild_id, [item["name"] for item in payload]))
+                if guild_id in forbidden_guild_ids:
+                    fake_response = SimpleNamespace(status=403, reason="Forbidden")
+                    raise discord.Forbidden(fake_response, {"code": 50001, "message": "Missing Access"})
+                return []
+
+        test_client = discord.Client(intents=discord.Intents.none())
+        test_client._connection.application_id = 999000111
+        test_command_tree = app_commands.CommandTree(test_client)
+        test_command_tree._http = FakeCommandSyncHttp()
+        for registered_command in registered_commands:
+            test_command_tree.add_command(registered_command)
+
+        guild_one = discord.Object(id=123456789012345678)
+        guild_two = discord.Object(id=987654321098765432)
+        reported_errors = []
+
+        def record_sync_error(error_source, error_details):
+            reported_errors.append((error_source, error_details))
+
+        # 1. Numeric DISCORD_GUILD_ID syncs commands to the guild and clears stale global commands.
+        guild_sync_ok = await sync_slash_commands_on_startup(
+            command_tree=test_command_tree,
+            connected_guilds=[guild_one, guild_two],
+            configured_guild_id_text=str(guild_one.id),
+            error_reporter=record_sync_error,
+        )
+        assert guild_sync_ok is True
+        assert reported_errors == []
+        assert recorded_http_calls == [
+            ("guild", guild_one.id, registered_command_names),
+            ("global", None, []),
+        ]
+
+        # In-memory global and guild trees must remain intact with callbacks and autocomplete preserved.
+        restored_global_commands = test_command_tree.get_commands()
+        guild_scoped_commands = test_command_tree.get_commands(guild=guild_one)
+        assert [command.name for command in restored_global_commands] == registered_command_names
+        assert [command.name for command in guild_scoped_commands] == registered_command_names
+        assert {
+            command.name: {parameter.name: parameter.autocomplete for parameter in command.parameters}
+            for command in restored_global_commands
+        } == expected_autocomplete_map
+
+        # Calling guild sync again must still sync every command (verifying nothing was lost).
+        recorded_http_calls.clear()
+        second_guild_sync_ok = await sync_slash_commands_on_startup(
+            command_tree=test_command_tree,
+            connected_guilds=[guild_one, guild_two],
+            configured_guild_id_text=str(guild_one.id),
+            error_reporter=record_sync_error,
+        )
+        assert second_guild_sync_ok is True
+        assert recorded_http_calls == [
+            ("guild", guild_one.id, registered_command_names),
+            ("global", None, []),
+        ]
+
+        # 2. Empty DISCORD_GUILD_ID syncs globally and clears stale guild commands on all connected guilds.
+        recorded_http_calls.clear()
+        global_sync_ok = await sync_slash_commands_on_startup(
+            command_tree=test_command_tree,
+            connected_guilds=[guild_one, guild_two],
+            configured_guild_id_text="",
+            error_reporter=record_sync_error,
+        )
+        assert global_sync_ok is True
+        assert reported_errors == []
+        assert recorded_http_calls == [
+            ("global", None, registered_command_names),
+            ("guild", guild_one.id, []),
+            ("guild", guild_two.id, []),
+        ]
+        assert [command.name for command in test_command_tree.get_commands()] == registered_command_names
+        assert test_command_tree.get_commands(guild=guild_one) == []
+        assert test_command_tree.get_commands(guild=guild_two) == []
+
+        # 3. Non-numeric DISCORD_GUILD_ID logs an error, syncs globally, and clears stale guild commands.
+        recorded_http_calls.clear()
+        reported_errors.clear()
+        invalid_guild_sync_ok = await sync_slash_commands_on_startup(
+            command_tree=test_command_tree,
+            connected_guilds=[guild_one],
+            configured_guild_id_text="https://discord.gg/example-invite",
+            error_reporter=record_sync_error,
+        )
+        assert invalid_guild_sync_ok is True
+        assert len(reported_errors) == 1
+        assert reported_errors[0][0] == "startup:DISCORD_GUILD_ID"
+        assert recorded_http_calls == [
+            ("global", None, registered_command_names),
+            ("guild", guild_one.id, []),
+        ]
+
+        # 4. If clearing stale global commands fails in guild mode, in-memory global commands are still restored.
+        recorded_http_calls.clear()
+        reported_errors.clear()
+        fake_error_response = SimpleNamespace(status=500, reason="Internal Server Error")
+        fail_global_sync_error = discord.HTTPException(fake_error_response, "Discord outage")
+        partial_guild_sync_ok = await sync_slash_commands_on_startup(
+            command_tree=test_command_tree,
+            connected_guilds=[guild_one],
+            configured_guild_id_text=str(guild_one.id),
+            error_reporter=record_sync_error,
+        )
+        fail_global_sync_error = None
+        assert partial_guild_sync_ok is False
+        assert reported_errors[0][0] == "startup:clear_global_commands"
+        assert [command.name for command in test_command_tree.get_commands()] == registered_command_names
+
+        # 5. If clearing one guild fails with Forbidden in global mode, other guilds are still cleared.
+        recorded_http_calls.clear()
+        reported_errors.clear()
+        forbidden_guild_ids.add(guild_one.id)
+        partial_global_sync_ok = await sync_slash_commands_on_startup(
+            command_tree=test_command_tree,
+            connected_guilds=[guild_one, guild_two],
+            configured_guild_id_text="",
+            error_reporter=record_sync_error,
+        )
+        forbidden_guild_ids.clear()
+        assert partial_global_sync_ok is False
+        assert reported_errors[0][0] == f"startup:clear_guild_commands:{guild_one.id}"
+        assert recorded_http_calls == [
+            ("global", None, registered_command_names),
+            ("guild", guild_one.id, []),
+            ("guild", guild_two.id, []),
+        ]
+
+        # 6. An empty global tree refuses to sync so it can never wipe guild or global commands.
+        empty_client = discord.Client(intents=discord.Intents.none())
+        empty_client._connection.application_id = 999000222
+        empty_command_tree = app_commands.CommandTree(empty_client)
+        empty_command_tree._http = FakeCommandSyncHttp()
+        recorded_http_calls.clear()
+        empty_guild_sync_ok = await sync_slash_commands_on_startup(
+            command_tree=empty_command_tree,
+            connected_guilds=[guild_one],
+            configured_guild_id_text=str(guild_one.id),
+            error_reporter=record_sync_error,
+        )
+        assert empty_guild_sync_ok is False
+        assert recorded_http_calls == []
+
+        # 7. Overlapping sync during guild-mode global clear cannot wipe guild commands.
+        global_clear_started = asyncio.Event()
+        allow_global_clear_finish = asyncio.Event()
+
+        class PausingGlobalClearHttp(FakeCommandSyncHttp):
+            async def bulk_upsert_global_commands(self, application_id, payload):
+                global_clear_started.set()
+                await allow_global_clear_finish.wait()
+                return await super().bulk_upsert_global_commands(application_id, payload)
+
+        test_command_tree._http = PausingGlobalClearHttp()
+        recorded_http_calls.clear()
+        first_sync_task = asyncio.create_task(
+            sync_slash_commands_on_startup(
+                command_tree=test_command_tree,
+                connected_guilds=[guild_one],
+                configured_guild_id_text=str(guild_one.id),
+                error_reporter=record_sync_error,
+            )
+        )
+        await global_clear_started.wait()
+        # While first_sync_task is awaiting global clear, _global_commands is temporarily empty.
+        overlapping_sync_ok = await sync_slash_commands_on_startup(
+            command_tree=test_command_tree,
+            connected_guilds=[guild_one],
+            configured_guild_id_text=str(guild_one.id),
+            error_reporter=record_sync_error,
+        )
+        assert overlapping_sync_ok is False
+        allow_global_clear_finish.set()
+        assert await first_sync_task is True
+        assert recorded_http_calls == [
+            ("guild", guild_one.id, registered_command_names),
+            ("global", None, []),
+        ]
+        assert [command.name for command in test_command_tree.get_commands()] == registered_command_names
+        assert [command.name for command in test_command_tree.get_commands(guild=guild_one)] == registered_command_names
+
+    asyncio.run(run_startup_sync_checks())
+
+
 if __name__ == "__main__":
     verify_grow_cycle_math()
     verify_profit_math()
     verify_sqlite_per_table_persistence_and_migration()
     verify_help_embeds_views_and_modals()
     verify_web_sync_api()
-    print("All ROB RUN per-table timer, profit, migration, help, modal, API, and SQLite checks passed.")
+    verify_slash_command_registration_and_startup_sync()
+    print("All ROB RUN per-table timer, profit, migration, help, modal, API, slash sync, and SQLite checks passed.")
