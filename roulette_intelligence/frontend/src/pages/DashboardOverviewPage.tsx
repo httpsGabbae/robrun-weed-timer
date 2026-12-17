@@ -13,6 +13,7 @@ import {
 } from "recharts";
 import { Activity, ArrowRight, Play, Radio, TrendingDown, TrendingUp } from "lucide-react";
 import {
+  AnalyticsDistributionResponse,
   AnalyticsFrequencyResponse,
   AnalyticsOverviewResponse,
   BankrollOverviewResponse,
@@ -30,6 +31,7 @@ import {
 import { RouletteNumberBadge } from "../components/RouletteNumberBadge";
 import { SpinInspectionModal } from "../components/SpinInspectionModal";
 import { HotColdOverdueNumbersCard } from "../components/HotColdOverdueNumbersCard";
+import { BetProbabilityAndObservedEdgeCard } from "../components/BetProbabilityAndObservedEdgeCard";
 
 interface DashboardOverviewPageProps {
   onNavigate: (pageId: NavigationPageId) => void;
@@ -48,6 +50,7 @@ export const DashboardOverviewPage: React.FC<DashboardOverviewPageProps> = ({ on
 
   const [overview, setOverview] = useState<AnalyticsOverviewResponse | null>(null);
   const [frequency, setFrequency] = useState<AnalyticsFrequencyResponse | null>(null);
+  const [distribution, setDistribution] = useState<AnalyticsDistributionResponse | null>(null);
   const [bankroll, setBankroll] = useState<BankrollOverviewResponse | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -69,12 +72,17 @@ export const DashboardOverviewPage: React.FC<DashboardOverviewPageProps> = ({ on
         ...sessionFilter,
         variant: activeProfile?.roulette_variant,
       }),
+      rouletteApiClient.getAnalyticsDistribution({
+        ...sessionFilter,
+        variant: activeProfile?.roulette_variant,
+      }),
       rouletteApiClient.getBankrollOverview(activeSession?.id),
     ])
-      .then(([overviewRes, freqRes, bankrollRes]) => {
+      .then(([overviewRes, freqRes, distRes, bankrollRes]) => {
         if (cancelled) return;
         setOverview(overviewRes);
         setFrequency(freqRes);
+        setDistribution(distRes);
         setBankroll(bankrollRes);
       })
       .catch((error) => {
@@ -462,6 +470,13 @@ export const DashboardOverviewPage: React.FC<DashboardOverviewPageProps> = ({ on
 
       {/* Hot, Cold & Most-Overdue Historical Summary */}
       <HotColdOverdueNumbersCard frequency={frequency} compact />
+
+      {/* Exact Bet Probability & Recorded-Spin Comparison */}
+      <BetProbabilityAndObservedEdgeCard
+        distribution={distribution}
+        frequency={frequency}
+        variant={activeProfile?.roulette_variant}
+      />
 
       {/* Bottom Mini-Charts */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

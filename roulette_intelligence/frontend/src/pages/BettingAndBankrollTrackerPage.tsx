@@ -15,11 +15,14 @@ import {
 } from "recharts";
 import { Check, Download, Plus, RefreshCcw, ShieldCheck, Trash2 } from "lucide-react";
 import {
+  AnalyticsDistributionResponse,
+  AnalyticsFrequencyResponse,
   BankrollOverviewResponse,
   BetCategoryType,
   BetRecord,
   RouletteSpinRecord,
 } from "../types/rouletteDomainTypes";
+import { BetProbabilityAndObservedEdgeCard } from "../components/BetProbabilityAndObservedEdgeCard";
 import {
   buildAuthenticatedAssetUrl,
   rouletteApiClient,
@@ -33,11 +36,13 @@ import {
 } from "../utils/rouletteNumberClassification";
 
 export const BettingAndBankrollTrackerPage: React.FC = () => {
-  const { activeSession, dataRefreshToken, triggerGlobalDataRefresh } = useLiveMonitoring();
+  const { activeSession, activeProfile, dataRefreshToken, triggerGlobalDataRefresh } = useLiveMonitoring();
 
   const [bankroll, setBankroll] = useState<BankrollOverviewResponse | null>(null);
   const [bets, setBets] = useState<BetRecord[]>([]);
   const [recentSpins, setRecentSpins] = useState<RouletteSpinRecord[]>([]);
+  const [distribution, setDistribution] = useState<AnalyticsDistributionResponse | null>(null);
+  const [frequency, setFrequency] = useState<AnalyticsFrequencyResponse | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
@@ -66,16 +71,28 @@ export const BettingAndBankrollTrackerPage: React.FC = () => {
     let cancelled = false;
     setErrorMessage(null);
 
+    const sessionFilter = activeSession ? { session_id: activeSession.id } : {};
+
     Promise.all([
       rouletteApiClient.getBankrollOverview(activeSession?.id),
       rouletteApiClient.listBets(activeSession?.id),
       activeSession ? rouletteApiClient.listSpins({ session_id: activeSession.id, limit: 30 }) : Promise.resolve([]),
+      rouletteApiClient.getAnalyticsDistribution({
+        ...sessionFilter,
+        variant: activeProfile?.roulette_variant,
+      }),
+      rouletteApiClient.getAnalyticsFrequency({
+        ...sessionFilter,
+        variant: activeProfile?.roulette_variant,
+      }),
     ])
-      .then(([bankrollRes, betsRes, spinsRes]) => {
+      .then(([bankrollRes, betsRes, spinsRes, distRes, freqRes]) => {
         if (cancelled) return;
         setBankroll(bankrollRes);
         setBets(betsRes);
         setRecentSpins(spinsRes);
+        setDistribution(distRes);
+        setFrequency(freqRes);
         setStartingBankrollInput(String(bankrollRes.starting_bankroll ?? 0));
         setCurrencyInput(bankrollRes.currency ?? "USD");
         setSessionBudgetInput(
@@ -102,6 +119,16 @@ export const BettingAndBankrollTrackerPage: React.FC = () => {
       setPayoutMultiplier(String(definition.defaultMultiplier));
       setBetSelection(definition.presetSelections?.[0] ?? "");
     }
+  };
+
+  const handleSelectProbabilityOption = (nextCategory: BetCategoryType, nextSelection: string) => {
+    setBetCategory(nextCategory);
+    const definition = ROULETTE_BET_CATEGORIES.find((item) => item.category === nextCategory);
+    if (definition) {
+      setPayoutMultiplier(String(definition.defaultMultiplier));
+    }
+    setBetSelection(nextSelection);
+    setStatusMessage(`Loaded ${nextCategory.replace("_", " ")} (${nextSelection}) into Manual Bet Logger.`);
   };
 
   const handleSaveBankrollSettings = async (event: React.FormEvent) => {
@@ -258,6 +285,14 @@ export const BettingAndBankrollTrackerPage: React.FC = () => {
           {statusMessage}
         </div>
       )}
+
+      {/* Exact Bet Probability & Recorded-Spin Comparison (1-click fills Bet Logger) */}
+      <BetProbabilityAndObservedEdgeCard
+        distribution={distribution}
+        frequency={frequency}
+        variant={activeProfile?.roulette_variant}
+        onSelectBet={handleSelectProbabilityOption}
+      />
 
       {/* Financial KPI Cards */}
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
