@@ -696,3 +696,76 @@ def test_existing_robrun_profile_without_table_quad_is_safely_backfilled_on_star
         assert preserved_spins[0].winning_number == "17"
 
     database_connection.database_engine.dispose()
+
+
+def test_wheel_spin_camera_view_rejected_and_transitions_lifecycle_to_spinning():
+    from vision.track_spin_lifecycle_state_machine import SpinLifecycleDetector
+
+    # Synthesize a wooden/brass roulette wheel close-up (brown wood + gold turret + red cone, minimal green felt)
+    wheel_frame = np.full((575, 1024, 3), (28, 48, 86), dtype=np.uint8)
+    cv2.circle(wheel_frame, (512, 310), 210, (36, 86, 150), thickness=28)
+    cv2.circle(wheel_frame, (512, 310), 115, (28, 36, 175), thickness=-1)
+    cv2.circle(wheel_frame, (512, 310), 34, (32, 118, 185), thickness=-1)
+    # Small green felt sliver in top-right corner like ROB RUN's wheel camera angle
+    wheel_frame[0:140, 740:1024] = (54, 118, 42)
+
+    profile = {
+        "roulette_variant": "european",
+        "recognition_settings": {"detection_mode": "dolly_marker"},
+    }
+    result = detect_dolly_marker_on_table(wheel_frame, profile)
+    assert result["dolly_found"] is False
+    assert result["detected_number"] is None
+    assert result["validation_status"] == "wheel_or_camera_away"
+    assert result["dolly_stats"]["table_visible"] is False
+
+    detector = SpinLifecycleDetector()
+    decision = detector.process_frame(result, region_image_bgr=wheel_frame, timestamp=10.0)
+    assert decision["should_record_spin"] is False
+    assert decision["lifecycle_state"] == "SPINNING"
+
+
+def test_stationary_dolly_with_pulsing_glow_or_chip_sweep_does_not_double_record():
+    from vision.track_spin_lifecycle_state_machine import SpinLifecycleDetector
+
+    detector = SpinLifecycleDetector(stability_frames=3, min_spin_cooldown_seconds=3.0)
+    dolly_obs = {
+        "detected_number": "29",
+        "confidence": 99.2,
+        "validation_status": "valid_auto_eligible",
+        "detection_mode": "dolly_marker",
+        "recognition_method": "dolly_marker_cv",
+    }
+    bright_cell = np.full((120, 100, 3), (60, 180, 140), dtype=np.uint8)
+    dim_cell = np.full((120, 100, 3), (40, 105, 50), dtype=np.uint8)
+
+    recorded = []
+    # 3 frames to lock spin #1 (t=1.0, 1.5, 2.0)
+    for t in (1.0, 1.5, 2.0):
+        dec = detector.process_frame(dolly_obs, region_image_bgr=bright_cell, timestamp=t)
+        if dec["should_record_spin"]:
+            recorded.append(dec["detected_number"])
+    assert recorded == ["29"]
+
+    # Highlight fades / chips swept while same dolly remains on 29 well past 3s cooldown
+    for t in (5.5, 6.0, 6.5, 7.0):
+        dec = detector.process_frame(dolly_obs, region_image_bgr=dim_cell, timestamp=t)
+        assert dec["should_record_spin"] is False
+        assert dec["is_duplicate_frame"] is True
+
+    # Only after dolly actually lifts (no_dolly_present) can another 29 record
+    clear_obs = {
+        "detected_number": None,
+        "confidence": 0.0,
+        "validation_status": "no_dolly_present",
+        "detection_mode": "dolly_marker",
+        "recognition_method": "dolly_marker_cv",
+    }
+    detector.process_frame(clear_obs, region_image_bgr=dim_cell, timestamp=8.0)
+    for t in (12.0, 12.5, 13.0):
+        dec = detector.process_frame(dolly_obs, region_image_bgr=bright_cell, timestamp=t)
+        if dec["should_record_spin"]:
+            recorded.append(dec["detected_number"])
+    assert recorded == ["29", "29"]
+
+

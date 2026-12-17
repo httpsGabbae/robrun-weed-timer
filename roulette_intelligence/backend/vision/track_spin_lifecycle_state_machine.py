@@ -187,8 +187,15 @@ class SpinLifecycleDetector:
         confidence = float(recognition_result.get("confidence", 0.0))
 
         # Keep visual transition history if the cropped region changed substantially from the last recorded spin.
+        # In dolly_marker mode, pulsing cell glow and chip sweeps change pixels while the same dolly stays placed,
+        # so new-spin transitions must come from dolly lift (no_dolly_present) or wheel spin (wheel_or_camera_away).
+        is_dolly_mode = (
+            recognition_result.get("detection_mode") == "dolly_marker"
+            or recognition_result.get("recognition_method") == "dolly_marker_cv"
+        )
         if (
-            self.last_recorded_number is not None
+            not is_dolly_mode
+            and self.last_recorded_number is not None
             and not self.has_transitioned_since_last_record
             and region_image_bgr is not None
             and self.last_recorded_region_image is not None
@@ -218,13 +225,22 @@ class SpinLifecycleDetector:
                 reason="OCR engine unavailable; detector entered ERROR state.",
             )
 
-        # 2. Non-actionable frame (cleared banner, spinning blur, low confidence, chip occlusion, out of range).
+        # 2. Non-actionable frame (cleared banner, wheel spin view, spinning blur, low confidence, chip occlusion, out of range).
         if (
             detected_number is None
             or validation_status not in ("valid_auto_eligible", "needs_confirmation")
         ):
             self.candidate_number = None
             self.candidate_stability_count = 0
+            if validation_status == "wheel_or_camera_away":
+                previous_phase = self.lifecycle_state
+                self.lifecycle_state = "SPINNING"
+                if previous_phase != "SPINNING":
+                    self._append_event(
+                        "lifecycle_transition",
+                        "Camera switched away from betting felt (wheel spin in progress).",
+                        {"from": previous_phase, "to": "SPINNING"},
+                    )
             if self.last_recorded_number is not None and not self.has_transitioned_since_last_record:
                 self.has_transitioned_since_last_record = True
                 self._append_event(

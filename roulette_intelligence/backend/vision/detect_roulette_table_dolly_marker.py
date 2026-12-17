@@ -448,12 +448,54 @@ def detect_dolly_marker_on_table(
     )
 
     warped_hsv = cv2.cvtColor(warped_table_bgr, cv2.COLOR_BGR2HSV)
-    blue_channel = warped_table_bgr[:, :, 0].astype(np.int16)
-    green_channel = warped_table_bgr[:, :, 1].astype(np.int16)
-    red_channel = warped_table_bgr[:, :, 2].astype(np.int16)
     hue_channel = warped_hsv[:, :, 0]
     saturation_channel = warped_hsv[:, :, 1]
     value_channel = warped_hsv[:, :, 2]
+
+    # Verify the green roulette felt is actually in view across both halves of the 1-36 grid.
+    # During ROB RUN wheel spins or camera pans, the wooden/brass wheel replaces the felt.
+    grid_hue = hue_channel[CANONICAL_HEADSPACE_TOP:, pad_left:]
+    grid_sat = saturation_channel[CANONICAL_HEADSPACE_TOP:, pad_left:]
+    grid_val = value_channel[CANONICAL_HEADSPACE_TOP:, pad_left:]
+    felt_green_mask = (
+        (grid_hue >= 38)
+        & (grid_hue <= 88)
+        & (grid_sat >= 40)
+        & (grid_val >= 35)
+    )
+    mid_grid_column = felt_green_mask.shape[1] // 2
+    left_green_ratio = float(np.mean(felt_green_mask[:, :mid_grid_column]))
+    right_green_ratio = float(np.mean(felt_green_mask[:, mid_grid_column:]))
+    preprocessing_version = f"dolly_cv_v2_h{color_profile['h_min']}_{color_profile['h_max']}_s{color_profile['s_min']}"
+
+    if min(left_green_ratio, right_green_ratio) < 0.25:
+        elapsed_ms = round((time.perf_counter() - start_clock) * 1000.0, 2)
+        return {
+            "detected_number": None,
+            "confidence": 0.0,
+            "recognition_method": "dolly_marker_cv",
+            "detection_mode": "dolly_marker",
+            "processing_time_ms": elapsed_ms,
+            "validation_status": "wheel_or_camera_away",
+            "raw_text": "",
+            "preprocessing_version": preprocessing_version,
+            "detected_color_hint": "unknown",
+            "warnings": warnings,
+            "chip_occlusion_detected": False,
+            "dolly_found": False,
+            "dolly_bbox_normalized": None,
+            "cell_crop_bgr": None,
+            "dolly_stats": {
+                "table_visible": False,
+                "left_green_ratio": round(left_green_ratio, 3),
+                "right_green_ratio": round(right_green_ratio, 3),
+                "candidate_count": 0,
+            },
+        }
+
+    blue_channel = warped_table_bgr[:, :, 0].astype(np.int16)
+    green_channel = warped_table_bgr[:, :, 1].astype(np.int16)
+    red_channel = warped_table_bgr[:, :, 2].astype(np.int16)
 
     gold_binary_mask = (
         (hue_channel >= color_profile["h_min"])
@@ -543,7 +585,33 @@ def detect_dolly_marker_on_table(
         )
 
     candidates.sort(key=lambda item: item["score"], reverse=True)
-    preprocessing_version = f"dolly_cv_v1_h{color_profile['h_min']}_{color_profile['h_max']}_s{color_profile['s_min']}"
+    total_gold_area_ratio = float(np.count_nonzero(cleaned_mask)) / float(max(1, cleaned_mask.size))
+
+    if total_gold_area_ratio > 0.035 or len(candidates) >= 4:
+        elapsed_ms = round((time.perf_counter() - start_clock) * 1000.0, 2)
+        return {
+            "detected_number": None,
+            "confidence": 0.0,
+            "recognition_method": "dolly_marker_cv",
+            "detection_mode": "dolly_marker",
+            "processing_time_ms": elapsed_ms,
+            "validation_status": "wheel_or_camera_away",
+            "raw_text": "",
+            "preprocessing_version": preprocessing_version,
+            "detected_color_hint": "unknown",
+            "warnings": warnings,
+            "chip_occlusion_detected": False,
+            "dolly_found": False,
+            "dolly_bbox_normalized": None,
+            "cell_crop_bgr": None,
+            "dolly_stats": {
+                "table_visible": False,
+                "left_green_ratio": round(left_green_ratio, 3),
+                "right_green_ratio": round(right_green_ratio, 3),
+                "total_gold_area_ratio": round(total_gold_area_ratio, 4),
+                "candidate_count": len(candidates),
+            },
+        }
 
     if not candidates:
         elapsed_ms = round((time.perf_counter() - start_clock) * 1000.0, 2)
@@ -563,6 +631,9 @@ def detect_dolly_marker_on_table(
             "dolly_bbox_normalized": None,
             "cell_crop_bgr": None,
             "dolly_stats": {
+                "table_visible": True,
+                "left_green_ratio": round(left_green_ratio, 3),
+                "right_green_ratio": round(right_green_ratio, 3),
                 "candidate_count": 0,
             },
         }
@@ -633,6 +704,9 @@ def detect_dolly_marker_on_table(
         "dolly_bbox_normalized": dolly_bbox_normalized,
         "cell_crop_bgr": cell_crop_bgr,
         "dolly_stats": {
+            "table_visible": True,
+            "left_green_ratio": round(left_green_ratio, 3),
+            "right_green_ratio": round(right_green_ratio, 3),
             "area": best_area,
             "box_width": best_candidate["box"][2],
             "box_height": best_candidate["box"][3],
