@@ -19,6 +19,7 @@ import {
 import { rouletteApiClient } from "../services/rouletteIntelligenceApiClient";
 import { useLiveMonitoring } from "../context/LiveMonitoringContext";
 import { RouletteNumberBadge } from "../components/RouletteNumberBadge";
+import { HotColdOverdueNumbersCard } from "../components/HotColdOverdueNumbersCard";
 
 type AnalyticsScopeType =
   | "current_session"
@@ -193,6 +194,9 @@ export const StatisticalAnalyticsPage: React.FC = () => {
         </div>
       ) : (
         <>
+          {/* Hot, Cold & Most-Overdue Historical Summary */}
+          <HotColdOverdueNumbersCard frequency={frequencyData} />
+
           {/* All-Number Frequency Chart with Theoretical Probability Reference Line */}
           <div className="rounded-lg border border-[#263040] bg-[#131820] p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">

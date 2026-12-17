@@ -35,6 +35,34 @@ import {
 } from "../services/rouletteIntelligenceApiClient";
 
 const CAPTURE_CONFIG_STORAGE_KEY = "roulette_intelligence_capture_config_v1";
+const DRAFT_CALIBRATION_STORAGE_PREFIX = "roulette_intelligence_draft_calibration_v1_";
+
+interface PersistedDraftCalibration {
+  regions?: Partial<Record<RobRunRegionKey, NormalizedRegionBox>>;
+  detectionMode?: DetectionModeType;
+  tableQuad?: [number, number][];
+  zeroColumnRatio?: number;
+}
+
+function loadSavedDraftCalibration(profileId: number): PersistedDraftCalibration | null {
+  try {
+    const raw = localStorage.getItem(`${DRAFT_CALIBRATION_STORAGE_PREFIX}${profileId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistedDraftCalibration;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistDraftCalibration(profileId: number | undefined, draft: PersistedDraftCalibration): void {
+  if (!profileId) return;
+  try {
+    localStorage.setItem(`${DRAFT_CALIBRATION_STORAGE_PREFIX}${profileId}`, JSON.stringify(draft));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 const DEFAULT_CAPTURE_CONFIG: LiveCaptureConfiguration = {
   fps: DEFAULT_CAPTURE_FPS,
@@ -245,6 +273,8 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
   const isEnsuringSessionRef = useRef<boolean>(false);
   const latestDetectorStateRef = useRef<string>("IDLE");
   const lastAutoMatchKeyRef = useRef<string | null>(null);
+  const lastHydratedProfileIdRef = useRef<number | null>(null);
+  const hasUnsavedCalibrationEditsRef = useRef<boolean>(false);
   const isFrameInFlightRef = useRef<boolean>(false);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const activeProfileRef = useRef<GameProfileRecord | null>(null);
@@ -323,15 +353,40 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     captureConfigRef.current = captureConfig;
   }, [captureConfig]);
 
+  // Only hydrate calibration drafts when switching to a different profile (never on updated_at refresh
+  // after spin confirmation or dolly color learning, which previously reset the user's dragged box!).
   useEffect(() => {
-    if (activeProfile) {
-      setDraftRegions(extractProfileRegions(activeProfile));
-      setDraftDetectionModeState(extractProfileDetectionMode(activeProfile));
-      setDraftTableQuadState(extractProfileTableQuad(activeProfile));
-      setDraftZeroColumnRatioState(extractProfileZeroColumnRatio(activeProfile));
-      previousDiffPixelsRef.current = null;
+    if (!activeProfile) return;
+    if (lastHydratedProfileIdRef.current === activeProfile.id) {
+      return;
     }
-  }, [activeProfile?.id, activeProfile?.updated_at]);
+    lastHydratedProfileIdRef.current = activeProfile.id;
+    hasUnsavedCalibrationEditsRef.current = false;
+
+    const cachedDraft = loadSavedDraftCalibration(activeProfile.id);
+    const baseRegions = extractProfileRegions(activeProfile);
+    const baseMode = extractProfileDetectionMode(activeProfile);
+    const baseQuad = extractProfileTableQuad(activeProfile);
+    const baseZeroRatio = extractProfileZeroColumnRatio(activeProfile);
+
+    setDraftRegions(cachedDraft?.regions ? { ...baseRegions, ...cachedDraft.regions } : baseRegions);
+    setDraftDetectionModeState(
+      cachedDraft?.detectionMode === "dolly_marker" || cachedDraft?.detectionMode === "ocr_badge"
+        ? cachedDraft.detectionMode
+        : baseMode
+    );
+    setDraftTableQuadState(
+      Array.isArray(cachedDraft?.tableQuad) && cachedDraft.tableQuad.length === 4
+        ? normalizeTableQuad(cachedDraft.tableQuad)
+        : baseQuad
+    );
+    setDraftZeroColumnRatioState(
+      typeof cachedDraft?.zeroColumnRatio === "number" && cachedDraft.zeroColumnRatio > 0
+        ? Math.max(0.2, Math.min(2.0, cachedDraft.zeroColumnRatio))
+        : baseZeroRatio
+    );
+    previousDiffPixelsRef.current = null;
+  }, [activeProfile?.id]);
 
   const refreshProfilesAndSessions = useCallback(async () => {
     try {
@@ -1486,28 +1541,60 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
 
   const setDraftRegionBox = useCallback(
     (regionKey: RobRunRegionKey, box: NormalizedRegionBox) => {
-      setDraftRegions((previous) => ({
-        ...previous,
-        [regionKey]: box,
-      }));
+      hasUnsavedCalibrationEditsRef.current = true;
+      setDraftRegions((previous) => {
+        const nextRegions = {
+          ...previous,
+          [regionKey]: box,
+        };
+        persistDraftCalibration(activeProfileRef.current?.id, {
+          regions: nextRegions,
+          detectionMode: draftDetectionModeRef.current,
+          tableQuad: draftTableQuadRef.current,
+          zeroColumnRatio: draftZeroColumnRatioRef.current,
+        });
+        return nextRegions;
+      });
     },
     []
   );
 
   const setDraftDetectionMode = useCallback((mode: DetectionModeType) => {
+    hasUnsavedCalibrationEditsRef.current = true;
     setDraftDetectionModeState(mode);
     previousDiffPixelsRef.current = null;
+    persistDraftCalibration(activeProfileRef.current?.id, {
+      regions: draftRegionsRef.current,
+      detectionMode: mode,
+      tableQuad: draftTableQuadRef.current,
+      zeroColumnRatio: draftZeroColumnRatioRef.current,
+    });
   }, []);
 
   const setDraftTableQuad = useCallback((quad: [number, number][]) => {
-    setDraftTableQuadState(normalizeTableQuad(quad));
+    hasUnsavedCalibrationEditsRef.current = true;
+    const normalized = normalizeTableQuad(quad);
+    setDraftTableQuadState(normalized);
     previousDiffPixelsRef.current = null;
+    persistDraftCalibration(activeProfileRef.current?.id, {
+      regions: draftRegionsRef.current,
+      detectionMode: draftDetectionModeRef.current,
+      tableQuad: normalized,
+      zeroColumnRatio: draftZeroColumnRatioRef.current,
+    });
   }, []);
 
   const setDraftZeroColumnRatio = useCallback((ratio: number) => {
+    hasUnsavedCalibrationEditsRef.current = true;
     const safeRatio = Number.isFinite(ratio) ? Math.max(0.2, Math.min(2.0, ratio)) : 1.0;
     setDraftZeroColumnRatioState(safeRatio);
     previousDiffPixelsRef.current = null;
+    persistDraftCalibration(activeProfileRef.current?.id, {
+      regions: draftRegionsRef.current,
+      detectionMode: draftDetectionModeRef.current,
+      tableQuad: draftTableQuadRef.current,
+      zeroColumnRatio: safeRatio,
+    });
   }, []);
 
   const saveDraftCalibrationToProfile = useCallback(async () => {
@@ -1577,6 +1664,14 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         })
         .catch(() => {});
     }
+
+    hasUnsavedCalibrationEditsRef.current = false;
+    persistDraftCalibration(updated.id, {
+      regions: { ...draftRegionsRef.current, winning_number: winningRegion },
+      detectionMode: currentDetectionMode,
+      tableQuad: currentTableQuad,
+      zeroColumnRatio: currentZeroRatio,
+    });
 
     setProfiles((previous) =>
       previous.map((item) => (item.id === updated.id ? updated : item))

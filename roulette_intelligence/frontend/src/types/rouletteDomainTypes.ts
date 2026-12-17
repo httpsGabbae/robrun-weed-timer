@@ -411,6 +411,8 @@ export interface NumberFrequencyItem {
   observed_percent: number;
   theoretical_percent: number;
   deviation_percent: number;
+  spins_since_last_seen: number | null;
+  never_seen: boolean;
 }
 
 export interface AnalyticsFrequencyResponse {
@@ -418,6 +420,9 @@ export interface AnalyticsFrequencyResponse {
   variant: RouletteVariantType;
   theoretical_percent: number;
   frequencies: NumberFrequencyItem[];
+  hot_numbers: NumberFrequencyItem[];
+  cold_numbers: NumberFrequencyItem[];
+  most_overdue_numbers: NumberFrequencyItem[];
 }
 
 export interface DistributionBucketItem {

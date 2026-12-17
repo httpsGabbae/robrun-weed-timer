@@ -769,3 +769,41 @@ def test_stationary_dolly_with_pulsing_glow_or_chip_sweep_does_not_double_record
     assert recorded == ["29", "29"]
 
 
+def test_hot_cold_and_most_overdue_frequency_calculations_are_exact():
+    from types import SimpleNamespace
+    from calculate_roulette_statistics_and_streaks import calculate_number_frequency_table
+
+    # Chronological oldest -> newest: 17, 29, 17, 0, 29, 17 (6 spins total)
+    # 17: count=3, last index=5 -> spins_since_last_seen=0 (just hit)
+    # 29: count=2, last index=4 -> spins_since_last_seen=1
+    # 0:  count=1, last index=3 -> spins_since_last_seen=2
+    # All other 34 numbers: count=0, never_seen=True, spins_since_last_seen=None
+    spins = [SimpleNamespace(winning_number=num) for num in ["17", "29", "17", "0", "29", "17"]]
+    table = calculate_number_frequency_table(spins, roulette_variant="european")
+
+    assert table["total_spins"] == 6
+    by_number = {entry["number"]: entry for entry in table["frequencies"]}
+    assert by_number["17"]["count"] == 3
+    assert by_number["17"]["spins_since_last_seen"] == 0
+    assert by_number["17"]["never_seen"] is False
+    assert by_number["29"]["count"] == 2
+    assert by_number["29"]["spins_since_last_seen"] == 1
+    assert by_number["0"]["count"] == 1
+    assert by_number["0"]["spins_since_last_seen"] == 2
+    assert by_number["5"]["count"] == 0
+    assert by_number["5"]["spins_since_last_seen"] is None
+    assert by_number["5"]["never_seen"] is True
+
+    hot_nums = [entry["number"] for entry in table["hot_numbers"]]
+    assert hot_nums == ["17", "29", "0"]
+
+    cold_nums = [entry["number"] for entry in table["cold_numbers"]]
+    assert len(cold_nums) == 5
+    assert all(entry["count"] == 0 for entry in table["cold_numbers"])
+
+    overdue_nums = [entry["number"] for entry in table["most_overdue_numbers"]]
+    assert len(overdue_nums) == 5
+    assert all(entry["never_seen"] is True for entry in table["most_overdue_numbers"])
+
+
+

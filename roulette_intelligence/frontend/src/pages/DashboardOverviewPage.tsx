@@ -29,6 +29,7 @@ import {
 } from "../utils/rouletteNumberClassification";
 import { RouletteNumberBadge } from "../components/RouletteNumberBadge";
 import { SpinInspectionModal } from "../components/SpinInspectionModal";
+import { HotColdOverdueNumbersCard } from "../components/HotColdOverdueNumbersCard";
 
 interface DashboardOverviewPageProps {
   onNavigate: (pageId: NavigationPageId) => void;
@@ -458,6 +459,9 @@ export const DashboardOverviewPage: React.FC<DashboardOverviewPageProps> = ({ on
           </div>
         )}
       </div>
+
+      {/* Hot, Cold & Most-Overdue Historical Summary */}
+      <HotColdOverdueNumbersCard frequency={frequency} compact />
 
       {/* Bottom Mini-Charts */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

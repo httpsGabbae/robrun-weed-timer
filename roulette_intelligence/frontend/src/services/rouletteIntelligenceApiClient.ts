@@ -1223,18 +1223,38 @@ export const rouletteApiClient = {
       ? (raw.frequencies as Array<Record<string, unknown>>)
       : [];
 
+    const mapFrequencyEntry = (item: Record<string, unknown>) => ({
+      number: String(item.number ?? ""),
+      color: String(item.color ?? "black") as RouletteColorType,
+      count: Number(item.count ?? 0),
+      observed_percent: Number(item.observed_pct ?? item.observed_percent ?? 0),
+      theoretical_percent: Number(item.theoretical_pct ?? item.theoretical_percent ?? 2.7),
+      deviation_percent: Number(item.deviation_pct ?? item.deviation_percent ?? 0),
+      spins_since_last_seen:
+        item.spins_since_last_seen !== undefined && item.spins_since_last_seen !== null
+          ? Number(item.spins_since_last_seen)
+          : null,
+      never_seen: Boolean(item.never_seen ?? item.spins_since_last_seen === null),
+    });
+
+    const rawHot = Array.isArray(raw.hot_numbers)
+      ? (raw.hot_numbers as Array<Record<string, unknown>>)
+      : [];
+    const rawCold = Array.isArray(raw.cold_numbers)
+      ? (raw.cold_numbers as Array<Record<string, unknown>>)
+      : [];
+    const rawOverdue = Array.isArray(raw.most_overdue_numbers)
+      ? (raw.most_overdue_numbers as Array<Record<string, unknown>>)
+      : [];
+
     return {
       total_spins: Number(raw.total_spins ?? 0),
       variant: String(raw.variant ?? "european") as RouletteVariantType,
       theoretical_percent: Number(raw.theoretical_number_pct ?? raw.theoretical_percent ?? 2.7),
-      frequencies: rawEntries.map((item) => ({
-        number: String(item.number ?? ""),
-        color: String(item.color ?? "black") as RouletteColorType,
-        count: Number(item.count ?? 0),
-        observed_percent: Number(item.observed_pct ?? item.observed_percent ?? 0),
-        theoretical_percent: Number(item.theoretical_pct ?? item.theoretical_percent ?? 2.7),
-        deviation_percent: Number(item.deviation_pct ?? item.deviation_percent ?? 0),
-      })),
+      frequencies: rawEntries.map(mapFrequencyEntry),
+      hot_numbers: rawHot.map(mapFrequencyEntry),
+      cold_numbers: rawCold.map(mapFrequencyEntry),
+      most_overdue_numbers: rawOverdue.map(mapFrequencyEntry),
     };
   },
 

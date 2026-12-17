@@ -70,6 +70,9 @@ def calculate_number_frequency_table(
     valid_numbers = get_valid_numbers_for_variant(roulette_variant, custom_numbers)
     total_spins = len(spins)
     counts = Counter(spin.winning_number for spin in spins)
+    last_seen_index_by_number: dict[str, int] = {}
+    for spin_index, spin in enumerate(spins):
+        last_seen_index_by_number[spin.winning_number] = spin_index
 
     all_numbers_ordered = list(valid_numbers)
     for observed_number in counts:
@@ -84,6 +87,11 @@ def calculate_number_frequency_table(
         observed_count = counts.get(number_text, 0)
         observed_pct = round((observed_count / total_spins) * 100.0, 2) if total_spins > 0 else 0.0
         deviation_pct = round(observed_pct - theoretical_pct, 2) if total_spins > 0 else 0.0
+        last_seen_index = last_seen_index_by_number.get(number_text)
+        spins_since_last_seen = (
+            (total_spins - 1) - last_seen_index if last_seen_index is not None else None
+        )
+        never_seen = last_seen_index is None
         try:
             classification = classify_roulette_number(
                 number_text,
@@ -102,14 +110,59 @@ def calculate_number_frequency_table(
                 "observed_pct": observed_pct,
                 "theoretical_pct": round(theoretical_pct, 2),
                 "deviation_pct": deviation_pct,
+                "spins_since_last_seen": spins_since_last_seen,
+                "never_seen": never_seen,
             }
         )
+
+    def _number_sort_key(number_text: str) -> tuple[int, str]:
+        if number_text == "0":
+            return (0, "0")
+        if number_text == "00":
+            return (1, "00")
+        if number_text.isdigit():
+            return (int(number_text) + 2, number_text)
+        return (1000, number_text)
+
+    if total_spins > 0:
+        hot_numbers = sorted(
+            [item for item in entries if item["count"] > 0],
+            key=lambda item: (
+                -int(item["count"]),
+                int(item["spins_since_last_seen"]) if item["spins_since_last_seen"] is not None else total_spins,
+                _number_sort_key(item["number"]),
+            ),
+        )[:5]
+        cold_numbers = sorted(
+            entries,
+            key=lambda item: (
+                int(item["count"]),
+                -(int(item["spins_since_last_seen"]) if item["spins_since_last_seen"] is not None else total_spins + 1),
+                _number_sort_key(item["number"]),
+            ),
+        )[:5]
+        most_overdue_numbers = sorted(
+            entries,
+            key=lambda item: (
+                0 if item["never_seen"] else 1,
+                -(int(item["spins_since_last_seen"]) if item["spins_since_last_seen"] is not None else total_spins + 1),
+                int(item["count"]),
+                _number_sort_key(item["number"]),
+            ),
+        )[:5]
+    else:
+        hot_numbers = []
+        cold_numbers = []
+        most_overdue_numbers = []
 
     return {
         "total_spins": total_spins,
         "variant": roulette_variant,
         "theoretical_number_pct": round(theoretical_pct, 2),
         "frequencies": entries,
+        "hot_numbers": hot_numbers,
+        "cold_numbers": cold_numbers,
+        "most_overdue_numbers": most_overdue_numbers,
     }
 
 
