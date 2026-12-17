@@ -48,6 +48,7 @@ export const LiveScreenMonitorPage: React.FC = () => {
     templateBankSummary,
     croppedPreviewDataUrl,
     latestRecognition,
+    lastActionableRecognition,
     recentDetectedSpins,
     pendingConfirmations,
     eventLog,
@@ -75,10 +76,24 @@ export const LiveScreenMonitorPage: React.FC = () => {
       window.location.hostname === "localhost" ||
       window.location.hostname === "127.0.0.1");
 
-  const confidenceValue = latestRecognition?.confidence ?? 0;
+  const unconfirmedRecentSpin = recentDetectedSpins.find(
+    (spin) => spin.verification_status !== "user_confirmed"
+  );
+  const displayedRecognition =
+    latestRecognition?.detected_number
+      ? latestRecognition
+      : lastActionableRecognition ?? latestRecognition;
+  const confirmableNumber =
+    pendingConfirmations[0]?.detectedNumber ??
+    latestRecognition?.detected_number ??
+    lastActionableRecognition?.detected_number ??
+    unconfirmedRecentSpin?.winning_number ??
+    null;
+
+  const confidenceValue = displayedRecognition?.confidence ?? 0;
   const confidenceTone = getConfidenceToneClasses(confidenceValue);
-  const latestProps = latestRecognition?.detected_number
-    ? classifyRouletteNumber(latestRecognition.detected_number)
+  const latestProps = displayedRecognition?.detected_number
+    ? classifyRouletteNumber(displayedRecognition.detected_number)
     : null;
 
   const totalVariantSlots = activeProfile?.roulette_variant === "american" ? 38 : 37;
@@ -509,8 +524,8 @@ export const LiveScreenMonitorPage: React.FC = () => {
 
             {/* Detected Number & Confidence */}
             <div className="flex items-center gap-4 rounded border border-[#263040] bg-[#0A0D12] p-4">
-              {latestRecognition?.detected_number ? (
-                <RouletteNumberBadge winningNumber={latestRecognition.detected_number} size="xl" />
+              {displayedRecognition?.detected_number ? (
+                <RouletteNumberBadge winningNumber={displayedRecognition.detected_number} size="xl" />
               ) : (
                 <div className="flex h-20 w-20 items-center justify-center rounded border border-dashed border-[#263040] text-2xl font-bold tabular-nums-mono text-[#4B5563]">
                   —
@@ -520,7 +535,7 @@ export const LiveScreenMonitorPage: React.FC = () => {
               <div className="flex-1 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] uppercase tracking-wider text-[#8B98AB]">
-                    Confidence
+                    {latestRecognition?.detected_number ? "Confidence" : displayedRecognition?.detected_number ? "Last Detected" : "Confidence"}
                   </span>
                   <span
                     className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold tabular-nums-mono ${confidenceTone.badgeClass}`}
@@ -536,11 +551,11 @@ export const LiveScreenMonitorPage: React.FC = () => {
                 </div>
                 <div className="flex items-center justify-between text-[11px] text-[#8B98AB]">
                   <span className="tabular-nums-mono">
-                    {latestRecognition?.recognition_method ?? "idle"}
+                    {displayedRecognition?.recognition_method ?? "idle"}
                   </span>
                   <span className="tabular-nums-mono">
-                    {latestRecognition
-                      ? `${latestRecognition.processing_time_ms.toFixed(1)} ms`
+                    {displayedRecognition
+                      ? `${displayedRecognition.processing_time_ms.toFixed(1)} ms`
                       : "0.0 ms"}
                   </span>
                 </div>
@@ -596,12 +611,12 @@ export const LiveScreenMonitorPage: React.FC = () => {
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  disabled={isBusyAction || !latestRecognition?.detected_number}
+                  disabled={isBusyAction || !confirmableNumber}
                   onClick={handleConfirmLatest}
                   className="inline-flex items-center justify-center gap-1.5 rounded bg-[#16A34A] px-3 py-2 text-xs font-semibold text-white hover:brightness-110 disabled:opacity-40"
                 >
                   <CheckCircle2 className="h-4 w-4" />
-                  Confirm Result
+                  {confirmableNumber ? `Confirm #${confirmableNumber}` : "Confirm Result"}
                 </button>
                 <button
                   type="button"

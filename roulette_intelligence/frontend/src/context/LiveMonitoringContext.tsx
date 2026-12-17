@@ -171,6 +171,7 @@ interface LiveMonitoringContextValue {
   refreshTemplateBankSummary: () => Promise<void>;
   croppedPreviewDataUrl: string | null;
   latestRecognition: RecognitionProcessFrameResponse | null;
+  lastActionableRecognition: RecognitionProcessFrameResponse | null;
   recentDetectedSpins: RouletteSpinRecord[];
   pendingConfirmations: PendingConfirmationItem[];
   eventLog: RecognitionEventLogEntry[];
@@ -224,6 +225,8 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     useState<TemplateBankSummary | null>(null);
   const [croppedPreviewDataUrl, setCroppedPreviewDataUrl] = useState<string | null>(null);
   const [latestRecognition, setLatestRecognition] =
+    useState<RecognitionProcessFrameResponse | null>(null);
+  const [lastActionableRecognition, setLastActionableRecognition] =
     useState<RecognitionProcessFrameResponse | null>(null);
   const [recentDetectedSpins, setRecentDetectedSpins] = useState<RouletteSpinRecord[]>([]);
   const [pendingConfirmations, setPendingConfirmations] = useState<PendingConfirmationItem[]>([]);
@@ -877,6 +880,14 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     (response: RecognitionProcessFrameResponse) => {
       latestDetectorStateRef.current = String(response.detector_state ?? "IDLE");
       setLatestRecognition(response);
+      if (
+        response.detected_number ||
+        response.spin?.id ||
+        response.learning_sample_id ||
+        response.recognition_log_id
+      ) {
+        setLastActionableRecognition(response);
+      }
 
       if (response.requires_confirmation && response.detected_number) {
         const confirmationId = `${response.recognition_log_id ?? Date.now()}-${response.detected_number}`;
@@ -1125,6 +1136,9 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         detection_mode: captured.detectionMode,
       });
       setLatestRecognition(response);
+      if (response.detected_number) {
+        setLastActionableRecognition(response);
+      }
       appendEventLog(
         "info",
         "test_crop_complete",
@@ -1187,29 +1201,94 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     async (overrideItem?: PendingConfirmationItem) => {
       const session = activeSessionRef.current;
       const profile = activeProfileRef.current;
-      if (!session) return;
+      if (!session) {
+        throw new Error(
+          "Create or select an active Session in the top bar before confirming a result."
+        );
+      }
 
-      const targetLogId = overrideItem?.recognitionLogId ?? latestRecognition?.recognition_log_id ?? null;
-      const targetSampleId = overrideItem?.learningSampleId ?? latestRecognition?.learning_sample_id ?? null;
-      const targetSpinId = overrideItem?.spinId ?? latestRecognition?.spin?.id ?? null;
-      const targetNumber = overrideItem?.detectedNumber ?? latestRecognition?.detected_number ?? undefined;
+      const fallbackPending = pendingConfirmations[0];
+      const fallbackRecognition =
+        latestRecognition?.detected_number ||
+        latestRecognition?.spin?.id ||
+        latestRecognition?.learning_sample_id ||
+        latestRecognition?.recognition_log_id
+          ? latestRecognition
+          : lastActionableRecognition;
+      const fallbackUnconfirmedSpin = recentDetectedSpins.find(
+        (spin) => spin.verification_status !== "user_confirmed"
+      );
 
-      await rouletteApiClient.confirmRecognitionResult({
-        session_id: session.id,
-        profile_id: profile?.id,
-        recognition_log_id: targetLogId,
-        learning_sample_id: targetSampleId,
-        spin_id: targetSpinId,
-        confirmed_number: targetNumber,
-      });
+      const targetLogId =
+        overrideItem?.recognitionLogId ??
+        fallbackPending?.recognitionLogId ??
+        fallbackRecognition?.recognition_log_id ??
+        fallbackUnconfirmedSpin?.recognition_log_id ??
+        null;
+      const targetSampleId =
+        overrideItem?.learningSampleId ??
+        fallbackPending?.learningSampleId ??
+        fallbackRecognition?.learning_sample_id ??
+        null;
+      const targetSpinId =
+        overrideItem?.spinId ??
+        fallbackPending?.spinId ??
+        fallbackRecognition?.spin?.id ??
+        fallbackUnconfirmedSpin?.id ??
+        null;
+      const targetNumber =
+        overrideItem?.detectedNumber ??
+        fallbackPending?.detectedNumber ??
+        fallbackRecognition?.detected_number ??
+        fallbackUnconfirmedSpin?.winning_number ??
+        undefined;
+
+      if (targetSpinId !== null || targetSampleId !== null || targetLogId !== null) {
+        await rouletteApiClient.confirmRecognitionResult({
+          session_id: session.id,
+          profile_id: profile?.id,
+          recognition_log_id: targetLogId,
+          learning_sample_id: targetSampleId,
+          spin_id: targetSpinId,
+          confirmed_number: targetNumber,
+        });
+      } else if (targetNumber) {
+        const createdSpin = await rouletteApiClient.createManualSpin({
+          session_id: session.id,
+          winning_number: targetNumber,
+          verification_status: "user_confirmed",
+        });
+        setRecentDetectedSpins((previous) =>
+          [createdSpin, ...previous.filter((item) => item.id !== createdSpin.id)].slice(0, 20)
+        );
+      } else {
+        throw new Error(
+          "No detected number available to confirm yet. Wait for a dolly/number detection or click Force Capture."
+        );
+      }
 
       if (overrideItem) {
         setPendingConfirmations((previous) =>
           previous.filter((item) => item.id !== overrideItem.id)
         );
+      } else if (fallbackPending) {
+        setPendingConfirmations((previous) =>
+          previous.filter((item) => item.id !== fallbackPending.id)
+        );
       } else if (targetLogId !== null) {
         setPendingConfirmations((previous) =>
           previous.filter((item) => item.recognitionLogId !== targetLogId)
+        );
+      }
+
+      setLastActionableRecognition(null);
+      if (targetSpinId !== null) {
+        setRecentDetectedSpins((previous) =>
+          previous.map((item) =>
+            item.id === targetSpinId
+              ? { ...item, verification_status: "user_confirmed" }
+              : item
+          )
         );
       }
 
@@ -1221,31 +1300,81 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       );
       triggerGlobalDataRefresh();
     },
-    [latestRecognition, appendEventLog, triggerGlobalDataRefresh]
+    [
+      latestRecognition,
+      lastActionableRecognition,
+      pendingConfirmations,
+      recentDetectedSpins,
+      appendEventLog,
+      triggerGlobalDataRefresh,
+    ]
   );
 
   const correctPendingOrLatestResult = useCallback(
     async (correctedNumber: string, overrideItem?: PendingConfirmationItem) => {
       const session = activeSessionRef.current;
       const profile = activeProfileRef.current;
-      if (!session) return;
+      if (!session) {
+        throw new Error(
+          "Create or select an active Session in the top bar before recording a correction."
+        );
+      }
 
-      const targetLogId = overrideItem?.recognitionLogId ?? latestRecognition?.recognition_log_id ?? null;
-      const targetSampleId = overrideItem?.learningSampleId ?? latestRecognition?.learning_sample_id ?? null;
-      const targetSpinId = overrideItem?.spinId ?? latestRecognition?.spin?.id ?? null;
+      const fallbackPending = pendingConfirmations[0];
+      const fallbackRecognition =
+        latestRecognition?.detected_number ||
+        latestRecognition?.spin?.id ||
+        latestRecognition?.learning_sample_id ||
+        latestRecognition?.recognition_log_id
+          ? latestRecognition
+          : lastActionableRecognition;
+      const fallbackRecentSpin = recentDetectedSpins[0];
 
-      await rouletteApiClient.correctRecognitionResult({
-        session_id: session.id,
-        profile_id: profile?.id,
-        recognition_log_id: targetLogId,
-        learning_sample_id: targetSampleId,
-        spin_id: targetSpinId,
-        corrected_number: correctedNumber,
-      });
+      const targetLogId =
+        overrideItem?.recognitionLogId ??
+        fallbackPending?.recognitionLogId ??
+        fallbackRecognition?.recognition_log_id ??
+        fallbackRecentSpin?.recognition_log_id ??
+        null;
+      const targetSampleId =
+        overrideItem?.learningSampleId ??
+        fallbackPending?.learningSampleId ??
+        fallbackRecognition?.learning_sample_id ??
+        null;
+      const targetSpinId =
+        overrideItem?.spinId ??
+        fallbackPending?.spinId ??
+        fallbackRecognition?.spin?.id ??
+        fallbackRecentSpin?.id ??
+        null;
+
+      if (targetSpinId !== null || targetSampleId !== null || targetLogId !== null) {
+        await rouletteApiClient.correctRecognitionResult({
+          session_id: session.id,
+          profile_id: profile?.id,
+          recognition_log_id: targetLogId,
+          learning_sample_id: targetSampleId,
+          spin_id: targetSpinId,
+          corrected_number: correctedNumber,
+        });
+      } else {
+        const createdSpin = await rouletteApiClient.createManualSpin({
+          session_id: session.id,
+          winning_number: correctedNumber,
+          verification_status: "user_corrected",
+        });
+        setRecentDetectedSpins((previous) =>
+          [createdSpin, ...previous.filter((item) => item.id !== createdSpin.id)].slice(0, 20)
+        );
+      }
 
       if (overrideItem) {
         setPendingConfirmations((previous) =>
           previous.filter((item) => item.id !== overrideItem.id)
+        );
+      } else if (fallbackPending) {
+        setPendingConfirmations((previous) =>
+          previous.filter((item) => item.id !== fallbackPending.id)
         );
       } else if (targetLogId !== null) {
         setPendingConfirmations((previous) =>
@@ -1253,6 +1382,7 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         );
       }
 
+      setLastActionableRecognition(null);
       appendEventLog(
         "warning",
         "result_corrected",
@@ -1261,7 +1391,14 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       );
       triggerGlobalDataRefresh();
     },
-    [latestRecognition, appendEventLog, triggerGlobalDataRefresh]
+    [
+      latestRecognition,
+      lastActionableRecognition,
+      pendingConfirmations,
+      recentDetectedSpins,
+      appendEventLog,
+      triggerGlobalDataRefresh,
+    ]
   );
 
   const resetLiveDetectorState = useCallback(async () => {
@@ -1274,6 +1411,7 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     });
     previousDiffPixelsRef.current = null;
     setLatestRecognition(null);
+    setLastActionableRecognition(null);
     appendEventLog("info", "detector_reset", "Spin lifecycle state machine reset to IDLE.");
   }, [appendEventLog]);
 
@@ -1451,6 +1589,7 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     refreshTemplateBankSummary,
     croppedPreviewDataUrl,
     latestRecognition,
+    lastActionableRecognition,
     recentDetectedSpins,
     pendingConfirmations,
     eventLog,
