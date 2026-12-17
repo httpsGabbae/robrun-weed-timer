@@ -1,17 +1,21 @@
 FROM python:3.12-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libglib2.0-0 libgomp1 \
+    && apt-get install -y --no-install-recommends libglib2.0-0 libgomp1 libgl1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && pip uninstall -y opencv-python \
+    && pip install --no-cache-dir --force-reinstall --no-deps "opencv-python-headless>=4.10.0" \
+    && python -c "import cv2, rapidocr_onnxruntime, fastapi, sqlalchemy, alembic; print('Docker imports OK:', cv2.__version__)"
 
 COPY . .
 
 ENV DATA_DIR=/data
+ENV PORT=8080
 ENV OMP_NUM_THREADS=1
 ENV OPENBLAS_NUM_THREADS=1
 ENV PYTHONUNBUFFERED=1
