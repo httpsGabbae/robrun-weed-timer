@@ -177,9 +177,42 @@ def _refresh_profile_template_bank(
             .order_by(LearningSample.verified_at.desc(), LearningSample.id.desc())
         ).scalars().all()
     )
+    high_confidence_auto_samples = list(
+        database_session.execute(
+            select(LearningSample)
+            .where(
+                LearningSample.game_profile_id == resolved_profile_id,
+                LearningSample.is_verified.is_(False),
+                LearningSample.confidence > 95.0,
+                LearningSample.detected_number.is_not(None),
+            )
+            .order_by(LearningSample.id.desc())
+        ).scalars().all()
+    )
+
+    template_entries: list[dict[str, Any]] = []
+    for sample in verified_samples:
+        template_entries.append(
+            {
+                "is_verified": True,
+                "confirmed_number": sample.confirmed_number,
+                "screenshot_path": sample.screenshot_path,
+            }
+        )
+    for sample in high_confidence_auto_samples:
+        if sample.is_correct is False:
+            continue
+        template_entries.append(
+            {
+                "is_verified": True,
+                "confirmed_number": sample.detected_number,
+                "screenshot_path": sample.screenshot_path,
+            }
+        )
+
     return template_adapter.refresh_profile_templates_from_disk(
         resolved_profile_id,
-        verified_samples,
+        template_entries,
         screenshots_directory=get_screenshots_directory(),
     )
 
@@ -360,7 +393,9 @@ def prune_unverified_screenshots_if_over_cap(
         }
 
     verified_paths = database_session.execute(
-        select(LearningSample.screenshot_path).where(LearningSample.is_verified.is_(True))
+        select(LearningSample.screenshot_path).where(
+            (LearningSample.is_verified.is_(True)) | (LearningSample.confidence > 95.0)
+        )
     ).scalars().all()
     protected_set: set[str] = {
         Path(raw_path).name for raw_path in verified_paths if raw_path
@@ -1163,6 +1198,7 @@ async def process_recognition_frame(
     recognition_log_id: int | None = None
     learning_sample_id: int | None = None
     screenshot_url: str | None = None
+    template_bank_summary: dict[str, Any] | None = None
 
     should_persist = bool(
         lifecycle_decision["should_record_spin"] or lifecycle_decision["requires_confirmation"]
@@ -1269,6 +1305,12 @@ async def process_recognition_frame(
             protected_filenames={saved_filename},
         )
 
+        if float(recognition_result["confidence"]) > 95.0 and recognition_result.get("detected_number"):
+            template_bank_summary = await _refresh_and_broadcast_template_bank(
+                database_session,
+                profile_id=effective_profile_id,
+            )
+
     response_payload = {
         "recognition": recognition_result,
         "lifecycle_decision": lifecycle_decision,
@@ -1278,6 +1320,7 @@ async def process_recognition_frame(
         "learning_sample_id": learning_sample_id,
         "screenshot_url": screenshot_url,
         "spin": recorded_spin_response.model_dump(mode="json") if recorded_spin_response else None,
+        "template_bank": template_bank_summary,
     }
 
     await live_event_hub.broadcast_event(

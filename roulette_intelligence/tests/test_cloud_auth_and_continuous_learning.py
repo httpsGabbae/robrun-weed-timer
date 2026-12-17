@@ -489,3 +489,42 @@ def test_cloud_deployment_config_files_exist_and_parse_cleanly():
     env_example_text = frontend_env_example_path.read_text(encoding="utf-8")
     for required_var in ("VITE_API_BASE_URL", "VITE_WS_URL", "VITE_DEFAULT_CAPTURE_FPS"):
         assert required_var in env_example_text
+
+
+def test_above_95_confidence_detection_auto_enrolls_into_template_bank(
+    isolated_cloud_environment,
+):
+    client = isolated_cloud_environment["client"]
+    profile_id = client.get("/api/profiles").json()[0]["id"]
+    session_id = client.post(
+        "/api/sessions",
+        json={"name": "Auto Template Session", "game_profile_id": profile_id, "starting_bankroll": 500.0},
+    ).json()["id"]
+
+    assert client.get(f"/api/learning/templates?profile_id={profile_id}").json()["total_templates"] == 0
+
+    badge_17_b64 = base64.b64encode(
+        encode_bgr_to_png_bytes(render_roulette_number_badge("17"))
+    ).decode("ascii")
+    capture_resp = client.post(
+        "/api/recognition/process-frame",
+        json={
+            "cropped_image_base64": badge_17_b64,
+            "profile_id": profile_id,
+            "session_id": session_id,
+            "force_capture": True,
+        },
+    )
+    assert capture_resp.status_code == 200
+    payload = capture_resp.json()
+    assert payload["recognition"]["detected_number"] == "17"
+    assert payload["recognition"]["confidence"] > 95.0
+    assert payload["template_bank"] is not None
+    assert payload["template_bank"]["total_templates"] == 1
+    assert "17" in payload["template_bank"]["covered_numbers"]
+
+    # Immediately reflected on GET /api/learning/templates without manual confirmation
+    bank = client.get(f"/api/learning/templates?profile_id={profile_id}").json()
+    assert bank["total_templates"] == 1
+    assert "17" in bank["covered_numbers"]
+
