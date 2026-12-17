@@ -107,26 +107,30 @@ Browsers restrict `navigator.mediaDevices.getDisplayMedia()` to **Secure Context
 
 ---
 
-## ROB RUN Roulette Calibration Walkthrough (1280×598 Reference)
+## ROB RUN Golden Dolly Mode (4-Corner Table Calibration)
 
-The platform ships with a seeded **`ROB RUN Roulette (1280x598 Reference)`** profile (`european`, 0–36) using normalized `[0.0, 1.0]` coordinates so crops scale cleanly across resolutions.
+Real ROB RUN gameplay places a **3D golden metallic roulette dolly (pawn)** directly on top of the winning number square on the trapezoidal `0 + 3×12` green felt table rather than popping up a separate winning-number banner. The default **`ROB RUN Roulette`** profile starts in **`Golden Dolly (ROB RUN Table)`** mode.
 
 1. **Create or select a Session** on the **Sessions** or **Dashboard** page (set starting bankroll, currency, and optional session budget).
-2. Open **Live Monitor** and click **Start Monitoring**. Select the browser tab or application window displaying ROB RUN Roulette.
-3. **Calibrate the Winning Number Region first (critical):**
-   - Keep the region selector on **`winning_number`**.
-   - Drag and resize the rectangle tightly around the **winning number display badge/banner only**—never include the `1–36` betting grid inside this box, or table numbers will interfere with result detection.
-4. **(Optional) Calibrate ROB RUN Multi-Region HUD boxes:**
-   - `countdown_timer` — Top-center betting countdown seconds.
-   - `total_bet` — Top-right total bet numeric readout.
-   - `betting_grid` — The `3×12` betting table grid (ROB RUN order: **TOP** `3, 6, ..., 36`, **MIDDLE** `2, 5, ..., 35`, **BOTTOM** `1, 4, ..., 34`).
-   - `dozens`, `outside_bets`, `payout_columns`, `chips` — Optional table telemetry regions.
-5. Click **Test Recognition** to verify the live cropped preview, detected number, confidence score, and latency without recording a spin.
-6. Click **Save Calibration** to persist the normalized coordinates and reference screen resolution (`screen_width × screen_height`) to SQLite.
-7. During live play:
-   - High-confidence stable reads (`>= 95%` across `stability_frames`, default 3) are auto-recorded.
-   - Medium-confidence reads (`80–94%`) enter `AWAITING_CONFIRMATION` for one-click **Confirm Result** or inline **Correct Number**.
-   - Use **Force Capture / New Spin** if an unusual animation causes the detector to wait.
+2. Open **Live Monitor**, confirm the mode toggle is set to **`Golden Dolly (ROB RUN Table)`**, and click **Start Monitoring** to share the ROB RUN game tab or window.
+3. **Align the 4 Perspective Table Corners** over ROB RUN's `1–36` betting grid so the perspective wireframe snaps onto the felt lines:
+   - **`TL: 3`** (Top-Left outer corner of square `3`) — default `[0.180, 0.155]`
+   - **`TR: 36`** (Top-Right outer corner of square `36`) — default `[0.818, 0.155]`
+   - **`BR: 34`** (Bottom-Right outer corner of square `34`) — default `[0.870, 0.568]`
+   - **`BL: 1`** (Bottom-Left outer corner of square `1`) — default `[0.105, 0.568]`
+   - The **`0`** trapezoid extends automatically one column width to the left of the `TL–BL` edge—no separate box needed. Use **Reset ROB RUN Default** anytime to restore the reference quad.
+4. Click **Test Recognition** while a golden dolly is resting on a winning square to verify the **Detected Dolly Crop Preview**, gold cell highlight, confidence score, and latency without recording a spin.
+5. Click **Save Calibration** to persist the 4-corner `table_quad` and `detection_mode` to the profile and **Share-Screen Layout Auto-Memory** (`remember-screen-layout`). Future screen shares at the same resolution or aspect ratio automatically recall your exact alignment.
+6. **Privacy & Low-Bandwidth Crop:** In Golden Dolly mode, the browser crops **only** the felt table bounding box (`0` + `1–36` quad + top headspace, scaled to `<= 960px` JPEG) before uploading—surrounding desktop overlays, chat panels, and browser chrome are never transmitted or saved. When the dolly clears between rounds (`no_dolly_present`), the lifecycle detector resets cleanly so back-to-back identical winning numbers (e.g., `30 -> clear -> 30`) record as separate spins.
+
+### Number Popup Mode (OCR) — Other Roulette Games
+
+For roulette games that show a dedicated winning-number popup banner instead of a physical table dolly, switch the Live Monitor / Game Profiles toggle to **`Number Popup (OCR)`**:
+
+1. Keep the region selector on **`winning_number`** and drag the rectangle tightly around the winning-number badge/banner only (never include the `1–36` betting grid inside this box).
+2. *(Optional)* Calibrate ROB RUN HUD regions (`countdown_timer`, `total_bet`, `betting_grid`, `dozens`, `outside_bets`, `payout_columns`, `chips`).
+3. Click **Test Recognition** to verify the cropped OCR read, then click **Save Calibration**.
+4. During live play, high-confidence stable reads (`>= 95%` across `stability_frames`, default 3) auto-record; medium-confidence reads (`80–94%`) enter `AWAITING_CONFIRMATION` for one-click **Confirm Result** or inline **Correct Number**; use **Force Capture / New Spin** if an unusual animation stalls detection.
 
 ---
 
@@ -207,6 +211,7 @@ Test suites included:
 - `tests/test_betting_and_bankroll_finance.py` — All 13 bet categories, `0` and `"00"` settlement, multi-bet spins, zero double-counting ledger checks, manual deposits/withdrawals/adjustments, refunds, spin re-settlement, deletions.
 - `tests/test_database_and_api_integration.py` — Alembic migration + FK enforcement, session pause/resume/end & restart recovery, screenshot serving & path-traversal blocking, Learning Center verification/split rules, analytics math, CSV & dataset ZIP exports (zero host path leaks), SQLite backup/restore integrity, WebSocket `/ws/live`.
 - `tests/test_cloud_auth_and_continuous_learning.py` — Friends-only passcode auth (REST, screenshot `?token=`, WebSocket `4401` & `?token=`, local unlocked mode), Option A Continuous Template Bank learning/broadcast/fast-path/cap, share-screen layout auto-memory (`exact` + `aspect_ratio`), storage cap auto-pruning preserving verified crops, and Railway/Vercel deployment config validation.
+- `tests/test_robrun_dolly_marker_detection.py` — Synthetic perspective-warped ROB RUN table (`0` + `3×12` grid with red/black ovals, tan text, `5k`/`100k` chips), zero false positives when no dolly is present, accurate dolly detection across `0/1/3/17/30/34/36`, tight `crop_bounds` sub-crop parity, ±18% brightness/gamma shift resilience, consecutive identical winning numbers (`30 -> clear -> 30` = 2 spins), layout auto-memory for `table_quad`/`detection_mode`, and legacy DB profile auto-backfill.
 
 ---
 

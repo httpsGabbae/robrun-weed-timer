@@ -134,14 +134,25 @@ class SpinResponse(BaseModel):
     screenshot_url: str | None = None
 
 
+class CropBoundsSchema(BaseModel):
+    x: float = Field(ge=0.0, le=1.0)
+    y: float = Field(ge=0.0, le=1.0)
+    width: float = Field(gt=0.0, le=1.0)
+    height: float = Field(gt=0.0, le=1.0)
+
+
 class ProcessFrameJsonRequest(BaseModel):
     cropped_image_base64: str | None = None
     full_frame_base64: str | None = None
     profile_id: int | None = None
     session_id: int | None = None
     force_capture: bool = False
+    already_cropped: bool | None = None
+    run_table_analysis: bool = False
     frame_width: int | None = None
     frame_height: int | None = None
+    crop_bounds: CropBoundsSchema | None = None
+    detection_mode: Literal["dolly_marker", "ocr_badge"] | None = None
 
 
 class RecognitionConfirmRequest(BaseModel):
@@ -230,9 +241,12 @@ class PrivatePasscodeLoginRequest(BaseModel):
 class RememberScreenLayoutRequest(BaseModel):
     screen_width: int = Field(ge=100, le=10000)
     screen_height: int = Field(ge=100, le=10000)
-    region_x: float = Field(ge=0.0, le=1.0)
-    region_y: float = Field(ge=0.0, le=1.0)
-    region_width: float = Field(gt=0.0, le=1.0)
-    region_height: float = Field(gt=0.0, le=1.0)
+    region_x: float | None = Field(default=None, ge=0.0, le=1.0)
+    region_y: float | None = Field(default=None, ge=0.0, le=1.0)
+    region_width: float | None = Field(default=None, gt=0.0, le=1.0)
+    region_height: float | None = Field(default=None, gt=0.0, le=1.0)
     secondary_regions: dict[str, Any] | None = None
+    table_quad: list[list[float]] | None = None
+    zero_column_ratio: float | None = Field(default=None, gt=0.1, le=3.0)
+    detection_mode: Literal["dolly_marker", "ocr_badge"] | None = None
     source_label: str | None = Field(default=None, max_length=160)

@@ -18,7 +18,33 @@ ALLOWED_CORS_ORIGINS = [
 
 LEARNING_TARGET_VERIFIED_SPINS = 100
 
+DEFAULT_ROBRUN_TABLE_QUAD: list[list[float]] = [
+    [0.180, 0.155],
+    [0.818, 0.155],
+    [0.870, 0.568],
+    [0.105, 0.568],
+]
+DEFAULT_ZERO_COLUMN_RATIO: float = 1.0
+DEFAULT_DOLLY_COLOR_PROFILE: dict[str, int] = {
+    "h_min": 11,
+    "h_max": 26,
+    "s_min": 150,
+    "v_min": 80,
+    "r_minus_g_min": 20,
+    "g_minus_b_min": 26,
+    "r_min": 95,
+}
+
 DEFAULT_ROBRUN_RECOGNITION_SETTINGS: dict[str, Any] = {
+    "detection_mode": "dolly_marker",
+    "table_quad": [
+        [0.180, 0.155],
+        [0.818, 0.155],
+        [0.870, 0.568],
+        [0.105, 0.568],
+    ],
+    "zero_column_ratio": DEFAULT_ZERO_COLUMN_RATIO,
+    "dolly_color_profile": dict(DEFAULT_DOLLY_COLOR_PROFILE),
     "auto_accept_threshold": 95.0,
     "auto_threshold": 95.0,
     "confirm_threshold": 80.0,

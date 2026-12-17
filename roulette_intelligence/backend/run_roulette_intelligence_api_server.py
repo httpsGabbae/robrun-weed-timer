@@ -29,6 +29,8 @@ from calculate_roulette_statistics_and_streaks import (
 )
 from configure_app_paths_and_settings import (
     DEFAULT_ROBRUN_RECOGNITION_SETTINGS,
+    DEFAULT_ROBRUN_TABLE_QUAD,
+    DEFAULT_ZERO_COLUMN_RATIO,
     LEARNING_TARGET_VERIFIED_SPINS,
     MAX_UPLOAD_IMAGE_BYTES,
     calculate_screenshots_storage_used_mb,
@@ -112,6 +114,13 @@ from manage_private_passcode_auth import (
     verify_signed_auth_token,
     verify_team_passcode,
 )
+from vision.detect_roulette_table_dolly_marker import (
+    clear_cached_learned_dolly_color_profiles,
+    learn_dolly_color_profile_from_cell_crop,
+    merge_learned_dolly_color_profile,
+    normalize_table_quad,
+    set_cached_learned_dolly_color_profile,
+)
 from vision.evaluate_recognition_accuracy_and_templates import (
     assign_dataset_split,
     evaluate_learning_dataset,
@@ -177,13 +186,63 @@ def _refresh_profile_template_bank(
 def _hydrate_all_profile_template_banks(database_session: Session) -> None:
     template_adapter = get_default_recognition_adapter().template_adapter
     template_adapter.clear_all_profile_templates()
-    profile_ids = list(
+    clear_cached_learned_dolly_color_profiles()
+    profiles = list(
         database_session.execute(
-            select(GameProfile.id).order_by(GameProfile.id.asc())
+            select(GameProfile).order_by(GameProfile.id.asc())
         ).scalars().all()
     )
-    for profile_id in profile_ids:
-        _refresh_profile_template_bank(database_session, profile_id)
+    for profile in profiles:
+        _refresh_profile_template_bank(database_session, profile.id)
+        learned_dolly = (profile.recognition_settings or {}).get("learned_dolly_color_profile")
+        if isinstance(learned_dolly, dict):
+            set_cached_learned_dolly_color_profile(profile.id, learned_dolly)
+
+
+def _refine_profile_dolly_color_from_sample(
+    database_session: Session,
+    profile_id: int | None,
+    sample_record: LearningSample | None,
+) -> dict[str, Any] | None:
+    if sample_record is None or sample_record.recognition_method != "dolly_marker_cv":
+        return None
+    if not sample_record.screenshot_path:
+        return None
+
+    resolved_profile_id = profile_id or sample_record.game_profile_id
+    if resolved_profile_id is None:
+        return None
+
+    screenshot_filename = Path(sample_record.screenshot_path).name
+    if not screenshot_filename:
+        return None
+    screenshot_file_path = get_screenshots_directory() / screenshot_filename
+    if not screenshot_file_path.is_file():
+        return None
+
+    crop_bgr = cv2.imread(str(screenshot_file_path))
+    if crop_bgr is None or crop_bgr.size == 0:
+        return None
+
+    sampled_color_profile = learn_dolly_color_profile_from_cell_crop(crop_bgr)
+    if sampled_color_profile is None:
+        return None
+
+    profile = database_session.get(GameProfile, resolved_profile_id)
+    if profile is None:
+        return None
+
+    merged_settings = deepcopy(profile.recognition_settings or DEFAULT_ROBRUN_RECOGNITION_SETTINGS)
+    updated_learned = merge_learned_dolly_color_profile(
+        merged_settings.get("learned_dolly_color_profile"),
+        sampled_color_profile,
+    )
+    merged_settings["learned_dolly_color_profile"] = updated_learned
+    profile.recognition_settings = merged_settings
+    profile.updated_at = utc_now()
+    database_session.commit()
+    set_cached_learned_dolly_color_profile(profile.id, updated_learned)
+    return updated_learned
 
 
 async def _refresh_and_broadcast_template_bank(
@@ -383,6 +442,76 @@ def _parse_optional_int(raw_value: Any) -> int | None:
     return int(raw_value)
 
 
+def _parse_optional_crop_bounds(raw_value: Any) -> dict[str, float] | None:
+    if raw_value is None:
+        return None
+    parsed_value = raw_value
+    if isinstance(raw_value, str):
+        cleaned = raw_value.strip()
+        if not cleaned:
+            return None
+        try:
+            parsed_value = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail="crop_bounds must be valid JSON.") from exc
+
+    if not isinstance(parsed_value, dict):
+        raise HTTPException(status_code=400, detail="crop_bounds must be an object with x, y, width, height.")
+
+    try:
+        crop_x = float(parsed_value["x"])
+        crop_y = float(parsed_value["y"])
+        crop_w = float(parsed_value["width"])
+        crop_h = float(parsed_value["height"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="crop_bounds must contain numeric x, y, width, and height fields.",
+        ) from exc
+
+    if not (0.0 <= crop_x <= 1.0 and 0.0 <= crop_y <= 1.0 and 0.0 < crop_w <= 1.0 and 0.0 < crop_h <= 1.0):
+        raise HTTPException(
+            status_code=400,
+            detail="crop_bounds coordinates must be normalized in [0, 1] with positive width and height.",
+        )
+
+    return {"x": crop_x, "y": crop_y, "width": crop_w, "height": crop_h}
+
+
+def _parse_optional_detection_mode(raw_value: Any) -> str | None:
+    if raw_value is None:
+        return None
+    cleaned = str(raw_value).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in {"dolly_marker", "ocr_badge"}:
+        raise HTTPException(
+            status_code=400,
+            detail="detection_mode must be 'dolly_marker' or 'ocr_badge'.",
+        )
+    return cleaned
+
+
+def _validate_optional_table_quad(raw_quad: Any) -> list[list[float]] | None:
+    if raw_quad is None:
+        return None
+    if not isinstance(raw_quad, list) or len(raw_quad) != 4:
+        raise HTTPException(status_code=400, detail="table_quad must contain exactly 4 [x, y] corner points.")
+    validated: list[list[float]] = []
+    for point in raw_quad:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise HTTPException(status_code=400, detail="Each table_quad corner must be a [x, y] pair.")
+        try:
+            px = float(point[0])
+            py = float(point[1])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="table_quad corner coordinates must be numeric.") from exc
+        if not (-0.1 <= px <= 1.1 and -0.1 <= py <= 1.1):
+            raise HTTPException(status_code=400, detail="table_quad coordinates must be normalized near [0, 1].")
+        validated.append([round(px, 5), round(py, 5)])
+    return validated
+
+
 async def _extract_frame_upload_payload(request: Request) -> dict[str, Any]:
     content_type = (request.headers.get("content-type") or "").lower()
 
@@ -436,6 +565,8 @@ async def _extract_frame_upload_payload(request: Request) -> dict[str, Any]:
             "run_table_analysis": _parse_bool_flag(form_data.get("run_table_analysis")),
             "frame_width": _parse_optional_int(form_data.get("frame_width")),
             "frame_height": _parse_optional_int(form_data.get("frame_height")),
+            "crop_bounds": _parse_optional_crop_bounds(form_data.get("crop_bounds")),
+            "detection_mode": _parse_optional_detection_mode(form_data.get("detection_mode")),
         }
 
     try:
@@ -466,6 +597,8 @@ async def _extract_frame_upload_payload(request: Request) -> dict[str, Any]:
         "run_table_analysis": _parse_bool_flag(json_body.get("run_table_analysis")),
         "frame_width": _parse_optional_int(json_body.get("frame_width")),
         "frame_height": _parse_optional_int(json_body.get("frame_height")),
+        "crop_bounds": _parse_optional_crop_bounds(json_body.get("crop_bounds")),
+        "detection_mode": _parse_optional_detection_mode(json_body.get("detection_mode")),
     }
 
 
@@ -887,8 +1020,16 @@ async def process_recognition_frame(
     elif full_frame_bgr is not None:
         source_frame_size = (int(full_frame_bgr.shape[1]), int(full_frame_bgr.shape[0]))
 
+    requested_crop_bounds = payload["crop_bounds"]
+    requested_detection_mode = payload["detection_mode"]
+    profile_detection_mode = str(settings.get("detection_mode") or "ocr_badge").strip().lower()
+    is_dolly_full_frame_mode = (
+        requested_detection_mode == "dolly_marker"
+        or (requested_detection_mode is None and profile_detection_mode == "dolly_marker")
+    )
+
     table_analysis: dict[str, Any] | None = None
-    if full_frame_bgr is not None:
+    if full_frame_bgr is not None and (payload["run_table_analysis"] or not is_dolly_full_frame_mode):
         previous_full_frame = previous_full_frames_by_scope.get(scope_key)
         table_analysis = analyze_robrun_table_frame(
             full_frame_bgr,
@@ -904,8 +1045,29 @@ async def process_recognition_frame(
             game_profile=profile,
             already_cropped=already_cropped,
             source_frame_size=source_frame_size,
+            crop_bounds=requested_crop_bounds,
+            detection_mode=requested_detection_mode,
+            return_cell_crop=True,
         )
-        region_image_for_storage = cropped_bgr
+        dolly_cell_crop_bgr = recognition_result.pop("cell_crop_bgr", None)
+        region_image_for_storage = (
+            dolly_cell_crop_bgr if dolly_cell_crop_bgr is not None else cropped_bgr
+        )
+    elif is_dolly_full_frame_mode:
+        assert full_frame_bgr is not None
+        recognition_result = recognize_result(
+            full_frame_bgr,
+            game_profile=profile,
+            already_cropped=False,
+            source_frame_size=source_frame_size,
+            crop_bounds=requested_crop_bounds,
+            detection_mode="dolly_marker",
+            return_cell_crop=True,
+        )
+        dolly_cell_crop_bgr = recognition_result.pop("cell_crop_bgr", None)
+        region_image_for_storage = (
+            dolly_cell_crop_bgr if dolly_cell_crop_bgr is not None else full_frame_bgr
+        )
     else:
         assert table_analysis is not None
         recognition_result = table_analysis["winning_number"]
@@ -1145,6 +1307,11 @@ async def confirm_recognition_result(
         else None
     )
     progress = _build_learning_progress_payload(database_session)
+    _refine_profile_dolly_color_from_sample(
+        database_session,
+        profile_id=profile.id if profile else None,
+        sample_record=sample_record,
+    )
     template_bank_summary = await _refresh_and_broadcast_template_bank(
         database_session,
         profile_id=profile.id if profile else None,
@@ -1257,6 +1424,11 @@ async def correct_recognition_result(
         else None
     )
     progress = _build_learning_progress_payload(database_session)
+    _refine_profile_dolly_color_from_sample(
+        database_session,
+        profile_id=profile.id if profile else None,
+        sample_record=sample_record,
+    )
     template_bank_summary = await _refresh_and_broadcast_template_bank(
         database_session,
         profile_id=profile.id if profile else None,
@@ -1338,8 +1510,19 @@ async def test_recognition_crop(
     elif full_frame_bgr is not None:
         source_frame_size = (int(full_frame_bgr.shape[1]), int(full_frame_bgr.shape[0]))
 
+    settings = (profile.recognition_settings if profile else None) or DEFAULT_ROBRUN_RECOGNITION_SETTINGS
+    requested_crop_bounds = payload["crop_bounds"]
+    requested_detection_mode = payload["detection_mode"]
+    profile_detection_mode = str(settings.get("detection_mode") or "ocr_badge").strip().lower()
+    is_dolly_full_frame_mode = (
+        requested_detection_mode == "dolly_marker"
+        or (requested_detection_mode is None and profile_detection_mode == "dolly_marker")
+    )
+
     table_analysis = None
-    if full_frame_bgr is not None and (payload["run_table_analysis"] or cropped_bgr is None):
+    if full_frame_bgr is not None and (
+        payload["run_table_analysis"] or (cropped_bgr is None and not is_dolly_full_frame_mode)
+    ):
         table_analysis = analyze_robrun_table_frame(full_frame_bgr, game_profile=profile)
 
     if cropped_bgr is not None:
@@ -1349,10 +1532,24 @@ async def test_recognition_crop(
             game_profile=profile,
             already_cropped=already_cropped,
             source_frame_size=source_frame_size,
+            crop_bounds=requested_crop_bounds,
+            detection_mode=requested_detection_mode,
+        )
+    elif is_dolly_full_frame_mode:
+        assert full_frame_bgr is not None
+        recognition_result = recognize_result(
+            full_frame_bgr,
+            game_profile=profile,
+            already_cropped=False,
+            source_frame_size=source_frame_size,
+            crop_bounds=requested_crop_bounds,
+            detection_mode="dolly_marker",
         )
     else:
         assert table_analysis is not None
         recognition_result = table_analysis["winning_number"]
+
+    recognition_result.pop("cell_crop_bgr", None)
 
     return {
         "recognition": recognition_result,
@@ -1536,31 +1733,64 @@ def remember_profile_screen_layout(
         if isinstance(request_body.source_label, str) and request_body.source_label.strip()
         else None
     )
+
+    merged_settings = deepcopy(profile.recognition_settings or DEFAULT_ROBRUN_RECOGNITION_SETTINGS)
+    validated_table_quad = _validate_optional_table_quad(request_body.table_quad)
+    effective_table_quad = (
+        validated_table_quad
+        if validated_table_quad is not None
+        else normalize_table_quad(merged_settings.get("table_quad") or DEFAULT_ROBRUN_TABLE_QUAD)
+    )
+    effective_zero_column_ratio = (
+        float(request_body.zero_column_ratio)
+        if request_body.zero_column_ratio is not None
+        else float(merged_settings.get("zero_column_ratio", DEFAULT_ZERO_COLUMN_RATIO))
+    )
+    effective_detection_mode = (
+        request_body.detection_mode
+        if request_body.detection_mode is not None
+        else str(merged_settings.get("detection_mode") or "dolly_marker")
+    )
+
+    effective_region_x = request_body.region_x if request_body.region_x is not None else profile.region_x
+    effective_region_y = request_body.region_y if request_body.region_y is not None else profile.region_y
+    effective_region_width = (
+        request_body.region_width if request_body.region_width is not None else profile.region_width
+    )
+    effective_region_height = (
+        request_body.region_height if request_body.region_height is not None else profile.region_height
+    )
+
     layout_entry = {
         "layout_key": layout_key,
         "screen_width": request_body.screen_width,
         "screen_height": request_body.screen_height,
         "aspect_ratio": aspect_ratio,
-        "region_x": request_body.region_x,
-        "region_y": request_body.region_y,
-        "region_width": request_body.region_width,
-        "region_height": request_body.region_height,
+        "region_x": effective_region_x,
+        "region_y": effective_region_y,
+        "region_width": effective_region_width,
+        "region_height": effective_region_height,
         "secondary_regions": request_body.secondary_regions or {},
+        "table_quad": effective_table_quad,
+        "zero_column_ratio": effective_zero_column_ratio,
+        "detection_mode": effective_detection_mode,
         "source_label": cleaned_source_label,
         "updated_at": utc_now().isoformat(),
     }
 
-    merged_settings = deepcopy(profile.recognition_settings or DEFAULT_ROBRUN_RECOGNITION_SETTINGS)
     learned_layouts = dict(merged_settings.get("learned_screen_layouts") or {})
     learned_layouts[layout_key] = layout_entry
     merged_settings["learned_screen_layouts"] = learned_layouts
+    merged_settings["table_quad"] = effective_table_quad
+    merged_settings["zero_column_ratio"] = effective_zero_column_ratio
+    merged_settings["detection_mode"] = effective_detection_mode
 
     regions = dict(merged_settings.get("regions") or {})
     regions["winning_number"] = {
-        "x": request_body.region_x,
-        "y": request_body.region_y,
-        "width": request_body.region_width,
-        "height": request_body.region_height,
+        "x": effective_region_x,
+        "y": effective_region_y,
+        "width": effective_region_width,
+        "height": effective_region_height,
     }
     if isinstance(request_body.secondary_regions, dict):
         for region_name, region_box in request_body.secondary_regions.items():
@@ -1570,10 +1800,10 @@ def remember_profile_screen_layout(
 
     profile.screen_width = request_body.screen_width
     profile.screen_height = request_body.screen_height
-    profile.region_x = request_body.region_x
-    profile.region_y = request_body.region_y
-    profile.region_width = request_body.region_width
-    profile.region_height = request_body.region_height
+    profile.region_x = effective_region_x
+    profile.region_y = effective_region_y
+    profile.region_width = effective_region_width
+    profile.region_height = effective_region_height
     profile.calibration_status = "calibrated"
     profile.recognition_settings = merged_settings
     profile.updated_at = utc_now()
@@ -1607,6 +1837,16 @@ def match_profile_screen_layout(
     requested_key = f"{width}x{height}"
     requested_ratio = width / float(height)
     requested_area = width * height
+    profile_table_quad = normalize_table_quad(settings.get("table_quad") or DEFAULT_ROBRUN_TABLE_QUAD)
+    profile_zero_ratio = float(settings.get("zero_column_ratio", DEFAULT_ZERO_COLUMN_RATIO))
+    profile_detection_mode = str(settings.get("detection_mode") or "dolly_marker")
+
+    def _enrich_layout_with_dolly_fields(raw_layout: dict[str, Any]) -> dict[str, Any]:
+        enriched = dict(raw_layout)
+        enriched.setdefault("table_quad", profile_table_quad)
+        enriched.setdefault("zero_column_ratio", profile_zero_ratio)
+        enriched.setdefault("detection_mode", profile_detection_mode)
+        return enriched
 
     if isinstance(learned_layouts, dict) and requested_key in learned_layouts:
         exact_layout = learned_layouts[requested_key]
@@ -1617,7 +1857,7 @@ def match_profile_screen_layout(
                 "profile_id": profile.id,
                 "requested_width": width,
                 "requested_height": height,
-                "layout": exact_layout,
+                "layout": _enrich_layout_with_dolly_fields(exact_layout),
             }
 
     best_ratio_match: dict[str, Any] | None = None
@@ -1646,7 +1886,7 @@ def match_profile_screen_layout(
             "profile_id": profile.id,
             "requested_width": width,
             "requested_height": height,
-            "layout": best_ratio_match,
+            "layout": _enrich_layout_with_dolly_fields(best_ratio_match),
         }
 
     regions_map = settings.get("regions") if isinstance(settings.get("regions"), dict) else {}
@@ -1665,6 +1905,9 @@ def match_profile_screen_layout(
         "region_width": profile.region_width,
         "region_height": profile.region_height,
         "secondary_regions": default_secondary_regions,
+        "table_quad": profile_table_quad,
+        "zero_column_ratio": profile_zero_ratio,
+        "detection_mode": profile_detection_mode,
         "source_label": None,
         "updated_at": profile.updated_at.isoformat() if profile.updated_at else None,
     }
@@ -1974,12 +2217,14 @@ async def update_spin(
         spin.verified_at = utc_now()
 
     verified_linked_profile_id: int | None = None
+    verified_linked_sample: LearningSample | None = None
     if spin.recognition_log_id is not None and spin.verification_status in {"user_confirmed", "user_corrected"}:
         linked_sample = database_session.execute(
             select(LearningSample).where(LearningSample.recognition_log_id == spin.recognition_log_id).limit(1)
         ).scalar_one_or_none()
         if linked_sample is not None:
             _verify_learning_sample(database_session, linked_sample, spin.winning_number)
+            verified_linked_sample = linked_sample
             verified_linked_profile_id = linked_sample.game_profile_id or (
                 _profile.id if _profile is not None else None
             )
@@ -1991,6 +2236,11 @@ async def update_spin(
         resettle_bets_linked_to_spin(database_session, spin)
 
     if verified_linked_profile_id is not None:
+        _refine_profile_dolly_color_from_sample(
+            database_session,
+            profile_id=verified_linked_profile_id,
+            sample_record=verified_linked_sample,
+        )
         await _refresh_and_broadcast_template_bank(database_session, verified_linked_profile_id)
 
     response = _serialize_spin(database_session, spin, variant=variant, custom_numbers=custom_numbers)
@@ -2100,9 +2350,15 @@ async def confirm_learning_sample(
     database_session.refresh(sample)
 
     progress = _build_learning_progress_payload(database_session)
+    resolved_sample_profile_id = sample.game_profile_id or (_profile.id if _profile is not None else None)
+    _refine_profile_dolly_color_from_sample(
+        database_session,
+        profile_id=resolved_sample_profile_id,
+        sample_record=sample,
+    )
     template_bank_summary = await _refresh_and_broadcast_template_bank(
         database_session,
-        profile_id=sample.game_profile_id or (_profile.id if _profile is not None else None),
+        profile_id=resolved_sample_profile_id,
     )
     await live_event_hub.broadcast_event("dataset_progress", progress)
 

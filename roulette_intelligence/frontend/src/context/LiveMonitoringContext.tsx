@@ -9,6 +9,7 @@ import React, {
 } from "react";
 import {
   AutoRecalledScreenLayoutNotice,
+  DetectionModeType,
   GameProfileRecord,
   LiveCaptureConfiguration,
   NormalizedRegionBox,
@@ -19,6 +20,11 @@ import {
   RouletteSpinRecord,
   TemplateBankSummary,
 } from "../types/rouletteDomainTypes";
+import {
+  computeDollyTableCropBounds,
+  DEFAULT_ROBRUN_TABLE_QUAD,
+  normalizeTableQuad,
+} from "../components/InteractiveTableQuadCalibrator";
 import {
   buildLiveWebSocketUrl,
   DEFAULT_CAPTURE_FPS,
@@ -97,6 +103,29 @@ export function extractProfileRegions(
   return regions;
 }
 
+export function extractProfileDetectionMode(profile: GameProfileRecord | null): DetectionModeType {
+  const configuredMode = profile?.recognition_settings?.detection_mode;
+  if (configuredMode === "dolly_marker" || configuredMode === "ocr_badge") {
+    return configuredMode;
+  }
+  if (profile?.game_identifier === "robrun_roulette") {
+    return "dolly_marker";
+  }
+  return "ocr_badge";
+}
+
+export function extractProfileTableQuad(profile: GameProfileRecord | null): [number, number][] {
+  return normalizeTableQuad(profile?.recognition_settings?.table_quad);
+}
+
+export function extractProfileZeroColumnRatio(profile: GameProfileRecord | null): number {
+  const rawRatio = profile?.recognition_settings?.zero_column_ratio;
+  if (typeof rawRatio === "number" && Number.isFinite(rawRatio) && rawRatio > 0) {
+    return Math.max(0.2, Math.min(2.0, rawRatio));
+  }
+  return 1.0;
+}
+
 export type WebSocketHealthStatus = "connected" | "connecting" | "disconnected";
 
 interface PendingConfirmationItem {
@@ -128,6 +157,12 @@ interface LiveMonitoringContextValue {
   updateCaptureConfig: (nextConfig: Partial<LiveCaptureConfiguration>) => void;
   draftRegions: Partial<Record<RobRunRegionKey, NormalizedRegionBox>>;
   setDraftRegionBox: (regionKey: RobRunRegionKey, box: NormalizedRegionBox) => void;
+  draftDetectionMode: DetectionModeType;
+  setDraftDetectionMode: (mode: DetectionModeType) => void;
+  draftTableQuad: [number, number][];
+  setDraftTableQuad: (quad: [number, number][]) => void;
+  draftZeroColumnRatio: number;
+  setDraftZeroColumnRatio: (ratio: number) => void;
   saveDraftCalibrationToProfile: () => Promise<void>;
   liveVideoDimensions: { width: number; height: number };
   setLiveVideoDimensions: (width: number, height: number) => void;
@@ -173,6 +208,12 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
   const [draftRegions, setDraftRegions] = useState<
     Partial<Record<RobRunRegionKey, NormalizedRegionBox>>
   >({});
+  const [draftDetectionMode, setDraftDetectionModeState] =
+    useState<DetectionModeType>("dolly_marker");
+  const [draftTableQuad, setDraftTableQuadState] = useState<[number, number][]>(() =>
+    DEFAULT_ROBRUN_TABLE_QUAD.map(([x, y]) => [x, y])
+  );
+  const [draftZeroColumnRatio, setDraftZeroColumnRatioState] = useState<number>(1.0);
   const [liveVideoDimensions, setLiveVideoDimensionsState] = useState<{
     width: number;
     height: number;
@@ -204,6 +245,9 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
   const activeProfileRef = useRef<GameProfileRecord | null>(null);
   const activeSessionRef = useRef<RouletteSessionRecord | null>(null);
   const draftRegionsRef = useRef<Partial<Record<RobRunRegionKey, NormalizedRegionBox>>>({});
+  const draftDetectionModeRef = useRef<DetectionModeType>(draftDetectionMode);
+  const draftTableQuadRef = useRef<[number, number][]>(draftTableQuad);
+  const draftZeroColumnRatioRef = useRef<number>(draftZeroColumnRatio);
   const captureConfigRef = useRef<LiveCaptureConfiguration>(captureConfig);
 
   const appendEventLog = useCallback(
@@ -259,12 +303,28 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
   }, [draftRegions]);
 
   useEffect(() => {
+    draftDetectionModeRef.current = draftDetectionMode;
+  }, [draftDetectionMode]);
+
+  useEffect(() => {
+    draftTableQuadRef.current = draftTableQuad;
+  }, [draftTableQuad]);
+
+  useEffect(() => {
+    draftZeroColumnRatioRef.current = draftZeroColumnRatio;
+  }, [draftZeroColumnRatio]);
+
+  useEffect(() => {
     captureConfigRef.current = captureConfig;
   }, [captureConfig]);
 
   useEffect(() => {
     if (activeProfile) {
       setDraftRegions(extractProfileRegions(activeProfile));
+      setDraftDetectionModeState(extractProfileDetectionMode(activeProfile));
+      setDraftTableQuadState(extractProfileTableQuad(activeProfile));
+      setDraftZeroColumnRatioState(extractProfileZeroColumnRatio(activeProfile));
+      previousDiffPixelsRef.current = null;
     }
   }, [activeProfile?.id, activeProfile?.updated_at]);
 
@@ -343,7 +403,56 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
           },
         };
         setDraftRegions(recalledRegions);
+        const recalledQuad =
+          Array.isArray(matchedLayout.table_quad) && matchedLayout.table_quad.length === 4
+            ? normalizeTableQuad(matchedLayout.table_quad)
+            : null;
+        if (recalledQuad) {
+          setDraftTableQuadState(recalledQuad);
+        }
+        const recalledZeroRatio =
+          typeof matchedLayout.zero_column_ratio === "number" &&
+          Number.isFinite(matchedLayout.zero_column_ratio) &&
+          matchedLayout.zero_column_ratio > 0
+            ? matchedLayout.zero_column_ratio
+            : null;
+        if (recalledZeroRatio !== null) {
+          setDraftZeroColumnRatioState(recalledZeroRatio);
+        }
+        const recalledDetectionMode =
+          matchedLayout.detection_mode === "dolly_marker" ||
+          matchedLayout.detection_mode === "ocr_badge"
+            ? matchedLayout.detection_mode
+            : null;
+        if (recalledDetectionMode) {
+          setDraftDetectionModeState(recalledDetectionMode);
+        }
         previousDiffPixelsRef.current = null;
+
+        // Sync recalled table quad/mode to the active backend profile so dolly homography matches immediately
+        if (recalledQuad && activeProfileRef.current?.id === profileId) {
+          const currentSavedQuad = extractProfileTableQuad(activeProfileRef.current);
+          const currentSavedMode = extractProfileDetectionMode(activeProfileRef.current);
+          const quadChanged = JSON.stringify(currentSavedQuad) !== JSON.stringify(recalledQuad);
+          const modeChanged =
+            recalledDetectionMode !== null && recalledDetectionMode !== currentSavedMode;
+          if (quadChanged || modeChanged) {
+            rouletteApiClient
+              .updateProfile(profileId, {
+                recognition_settings: {
+                  table_quad: recalledQuad,
+                  ...(recalledZeroRatio !== null ? { zero_column_ratio: recalledZeroRatio } : {}),
+                  ...(recalledDetectionMode ? { detection_mode: recalledDetectionMode } : {}),
+                },
+              })
+              .then((syncedProfile) => {
+                setProfiles((previous) =>
+                  previous.map((item) => (item.id === syncedProfile.id ? syncedProfile : item))
+                );
+              })
+              .catch(() => {});
+          }
+        }
 
         setAutoRecalledLayoutNotice({
           streamWidth: width,
@@ -583,9 +692,12 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     (options?: { allowFullFrame?: boolean }): {
       croppedBase64: string;
       fullBase64: string | null;
+      cropBounds: NormalizedRegionBox | null;
+      detectionMode: DetectionModeType;
       videoWidth: number;
       videoHeight: number;
       diffScore: number;
+      significantChangedPixels: number;
     } | null => {
       const videoNode = hiddenVideoRef.current;
       if (
@@ -599,35 +711,82 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
 
       const videoWidth = videoNode.videoWidth;
       const videoHeight = videoNode.videoHeight;
-
-      const winningRegion = draftRegionsRef.current.winning_number ?? {
-        x: 0.42,
-        y: 0.05,
-        width: 0.16,
-        height: 0.14,
-      };
-
-      const sourceX = Math.max(0, Math.floor(winningRegion.x * videoWidth));
-      const sourceY = Math.max(0, Math.floor(winningRegion.y * videoHeight));
-      const sourceW = Math.max(
-        8,
-        Math.min(videoWidth - sourceX, Math.floor(winningRegion.width * videoWidth))
-      );
-      const sourceH = Math.max(
-        8,
-        Math.min(videoHeight - sourceY, Math.floor(winningRegion.height * videoHeight))
-      );
+      const currentDetectionMode = draftDetectionModeRef.current;
 
       if (!cropCanvasRef.current) {
         cropCanvasRef.current = document.createElement("canvas");
       }
       const cropCanvas = cropCanvasRef.current;
-      cropCanvas.width = sourceW;
-      cropCanvas.height = sourceH;
+
+      let sourceX = 0;
+      let sourceY = 0;
+      let sourceW = 0;
+      let sourceH = 0;
+      let actualCropBounds: NormalizedRegionBox | null = null;
+      let jpegQuality = 0.82;
+
+      if (currentDetectionMode === "dolly_marker") {
+        const rawTableBounds = computeDollyTableCropBounds(
+          draftTableQuadRef.current,
+          draftZeroColumnRatioRef.current
+        );
+        sourceX = Math.max(0, Math.floor(rawTableBounds.x * videoWidth));
+        sourceY = Math.max(0, Math.floor(rawTableBounds.y * videoHeight));
+        sourceW = Math.max(
+          16,
+          Math.min(videoWidth - sourceX, Math.ceil(rawTableBounds.width * videoWidth))
+        );
+        sourceH = Math.max(
+          16,
+          Math.min(videoHeight - sourceY, Math.ceil(rawTableBounds.height * videoHeight))
+        );
+        actualCropBounds = {
+          x: sourceX / videoWidth,
+          y: sourceY / videoHeight,
+          width: sourceW / videoWidth,
+          height: sourceH / videoHeight,
+        };
+
+        const maxDollyCropWidth = 960;
+        const scale = sourceW > maxDollyCropWidth ? maxDollyCropWidth / sourceW : 1;
+        cropCanvas.width = Math.max(16, Math.round(sourceW * scale));
+        cropCanvas.height = Math.max(16, Math.round(sourceH * scale));
+        jpegQuality = 0.8;
+      } else {
+        const winningRegion = draftRegionsRef.current.winning_number ?? {
+          x: 0.42,
+          y: 0.05,
+          width: 0.16,
+          height: 0.14,
+        };
+        sourceX = Math.max(0, Math.floor(winningRegion.x * videoWidth));
+        sourceY = Math.max(0, Math.floor(winningRegion.y * videoHeight));
+        sourceW = Math.max(
+          8,
+          Math.min(videoWidth - sourceX, Math.floor(winningRegion.width * videoWidth))
+        );
+        sourceH = Math.max(
+          8,
+          Math.min(videoHeight - sourceY, Math.floor(winningRegion.height * videoHeight))
+        );
+        cropCanvas.width = sourceW;
+        cropCanvas.height = sourceH;
+      }
+
       const cropCtx = cropCanvas.getContext("2d", { willReadFrequently: true });
       if (!cropCtx) return null;
 
-      cropCtx.drawImage(videoNode, sourceX, sourceY, sourceW, sourceH, 0, 0, sourceW, sourceH);
+      cropCtx.drawImage(
+        videoNode,
+        sourceX,
+        sourceY,
+        sourceW,
+        sourceH,
+        0,
+        0,
+        cropCanvas.width,
+        cropCanvas.height
+      );
 
       // Client-side frame-diff calculation on a 48x48 downsampled canvas
       if (!diffCanvasRef.current) {
@@ -638,12 +797,14 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       const diffCanvas = diffCanvasRef.current;
       const diffCtx = diffCanvas.getContext("2d", { willReadFrequently: true });
       let diffScore = 100;
+      let significantChangedPixels = 48 * 48;
       if (diffCtx) {
         diffCtx.drawImage(cropCanvas, 0, 0, 48, 48);
         const currentPixels = diffCtx.getImageData(0, 0, 48, 48).data;
         const previousPixels = previousDiffPixelsRef.current;
         if (previousPixels && previousPixels.length === currentPixels.length) {
           let totalAbsoluteDiff = 0;
+          let changedPixelCount = 0;
           const totalChannels = currentPixels.length;
           for (let index = 0; index < totalChannels; index += 4) {
             const currGray =
@@ -655,17 +816,27 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
               previousPixels[index + 1] * 0.587 +
               previousPixels[index + 2] * 0.114;
             totalAbsoluteDiff += Math.abs(currGray - prevGray);
+
+            const rgbManhattanDiff =
+              Math.abs(currentPixels[index] - previousPixels[index]) +
+              Math.abs(currentPixels[index + 1] - previousPixels[index + 1]) +
+              Math.abs(currentPixels[index + 2] - previousPixels[index + 2]);
+            if (rgbManhattanDiff >= 45) {
+              changedPixelCount += 1;
+            }
           }
           diffScore = totalAbsoluteDiff / (48 * 48);
+          significantChangedPixels = changedPixelCount;
         }
         previousDiffPixelsRef.current = new Uint8ClampedArray(currentPixels);
       }
 
-      const croppedDataUrl = cropCanvas.toDataURL("image/jpeg", 0.82);
+      const croppedDataUrl = cropCanvas.toDataURL("image/jpeg", jpegQuality);
       setCroppedPreviewDataUrl(croppedDataUrl);
 
       let fullBase64: string | null = null;
       const shouldCaptureFullFrame =
+        currentDetectionMode === "ocr_badge" &&
         Boolean(options?.allowFullFrame) &&
         captureConfigRef.current.autoSendFullFrameForRobRun &&
         !IS_REMOTE_CLOUD_API;
@@ -691,9 +862,12 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       return {
         croppedBase64: croppedDataUrl,
         fullBase64,
+        cropBounds: actualCropBounds,
+        detectionMode: currentDetectionMode,
         videoWidth,
         videoHeight,
         diffScore,
+        significantChangedPixels,
       };
     },
     []
@@ -769,7 +943,11 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       const captured = captureCurrentCroppedAndFullFrames({ allowFullFrame: false });
       if (!captured) return;
 
-      const frameChanged = captured.diffScore >= captureConfigRef.current.frameDiffThreshold;
+      const frameChanged =
+        captured.detectionMode === "dolly_marker"
+          ? captured.diffScore >= Math.min(captureConfigRef.current.frameDiffThreshold, 1.2) ||
+            captured.significantChangedPixels >= 4
+          : captured.diffScore >= captureConfigRef.current.frameDiffThreshold;
       if (frameChanged) {
         stabilizationFramesRemainingRef.current = Math.max(
           2,
@@ -799,6 +977,8 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
           force_capture: false,
           screen_width: captured.videoWidth,
           screen_height: captured.videoHeight,
+          crop_bounds: captured.cropBounds,
+          detection_mode: captured.detectionMode,
         });
         setBackendReachable(true);
         setBackendErrorMessage(null);
@@ -941,6 +1121,8 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         profile_id: profile.id,
         screen_width: captured.videoWidth,
         screen_height: captured.videoHeight,
+        crop_bounds: captured.cropBounds,
+        detection_mode: captured.detectionMode,
       });
       setLatestRecognition(response);
       appendEventLog(
@@ -982,6 +1164,8 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         force_capture: true,
         screen_width: captured.videoWidth,
         screen_height: captured.videoHeight,
+        crop_bounds: captured.cropBounds,
+        detection_mode: captured.detectionMode,
       });
       handleRecognitionResponse(response);
       appendEventLog(
@@ -1103,6 +1287,22 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     []
   );
 
+  const setDraftDetectionMode = useCallback((mode: DetectionModeType) => {
+    setDraftDetectionModeState(mode);
+    previousDiffPixelsRef.current = null;
+  }, []);
+
+  const setDraftTableQuad = useCallback((quad: [number, number][]) => {
+    setDraftTableQuadState(normalizeTableQuad(quad));
+    previousDiffPixelsRef.current = null;
+  }, []);
+
+  const setDraftZeroColumnRatio = useCallback((ratio: number) => {
+    const safeRatio = Number.isFinite(ratio) ? Math.max(0.2, Math.min(2.0, ratio)) : 1.0;
+    setDraftZeroColumnRatioState(safeRatio);
+    previousDiffPixelsRef.current = null;
+  }, []);
+
   const saveDraftCalibrationToProfile = useCallback(async () => {
     const profile = activeProfileRef.current;
     if (!profile) return;
@@ -1127,6 +1327,9 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       liveVideoDimensions.width > 0 ? liveVideoDimensions.width : profile.screen_width;
     const effectiveHeight =
       liveVideoDimensions.height > 0 ? liveVideoDimensions.height : profile.screen_height;
+    const currentDetectionMode = draftDetectionModeRef.current;
+    const currentTableQuad = normalizeTableQuad(draftTableQuadRef.current);
+    const currentZeroRatio = draftZeroColumnRatioRef.current;
 
     const updated = await rouletteApiClient.updateProfile(profile.id, {
       screen_width: effectiveWidth,
@@ -1138,6 +1341,9 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       calibration_status: "calibrated",
       recognition_settings: {
         ...profile.recognition_settings,
+        detection_mode: currentDetectionMode,
+        table_quad: currentTableQuad,
+        zero_column_ratio: currentZeroRatio,
         regions: {
           ...draftRegionsRef.current,
           winning_number: winningRegion,
@@ -1157,6 +1363,9 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
           region_width: winningRegion.width,
           region_height: winningRegion.height,
           secondary_regions: secondaryRegions,
+          table_quad: currentTableQuad,
+          zero_column_ratio: currentZeroRatio,
+          detection_mode: currentDetectionMode,
           source_label: sourceLabel,
         })
         .catch(() => {});
@@ -1168,7 +1377,9 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     appendEventLog(
       "success",
       "calibration_saved",
-      `Saved & remembered calibrated layout (${effectiveWidth}×${effectiveHeight}) for "${updated.name}".`
+      `Saved & remembered ${
+        currentDetectionMode === "dolly_marker" ? "Golden Dolly 4-corner" : "OCR region"
+      } layout (${effectiveWidth}×${effectiveHeight}) for "${updated.name}".`
     );
   }, [liveVideoDimensions, appendEventLog]);
 
@@ -1226,6 +1437,12 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     updateCaptureConfig,
     draftRegions,
     setDraftRegionBox,
+    draftDetectionMode,
+    setDraftDetectionMode,
+    draftTableQuad,
+    setDraftTableQuad,
+    draftZeroColumnRatio,
+    setDraftZeroColumnRatio,
     saveDraftCalibrationToProfile,
     liveVideoDimensions,
     setLiveVideoDimensions,

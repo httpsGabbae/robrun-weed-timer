@@ -5,6 +5,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from .detect_roulette_table_dolly_marker import detect_dolly_marker_on_table
 from .preprocess_roulette_images_for_ocr import (
     compute_preprocessing_version,
     crop_normalized_region,
@@ -330,6 +331,31 @@ def resolve_profile_region(
     return dict(DEFAULT_ROBRUN_NORMALIZED_REGIONS[region_name])
 
 
+def _should_use_dolly_marker_mode(
+    settings: dict[str, Any],
+    *,
+    detection_mode: str | None,
+    already_cropped: bool,
+    crop_bounds: dict[str, float] | None,
+    frame_width: int,
+    frame_height: int,
+) -> bool:
+    if detection_mode == "dolly_marker":
+        return True
+    if detection_mode == "ocr_badge":
+        return False
+
+    profile_mode = str(settings.get("detection_mode") or "ocr_badge").strip().lower()
+    if profile_mode != "dolly_marker":
+        return False
+
+    if crop_bounds is not None or not already_cropped:
+        return True
+
+    # Small single-number badge crops without crop_bounds stay on OCR mode for backwards compatibility.
+    return frame_width >= 320 and frame_height >= 160
+
+
 def recognize_result(
     image_bgr: np.ndarray,
     game_profile: Any = None,
@@ -337,12 +363,34 @@ def recognize_result(
     already_cropped: bool = False,
     source_frame_size: tuple[int, int] | None = None,
     recognition_adapter: NumberRecognitionAdapter | None = None,
+    crop_bounds: dict[str, float] | None = None,
+    detection_mode: str | None = None,
+    return_cell_crop: bool = False,
 ) -> dict[str, Any]:
     start_time = time.perf_counter()
     validated_image = ensure_three_channel_bgr(image_bgr)
     frame_height, frame_width = validated_image.shape[:2]
 
     settings = extract_recognition_settings(game_profile)
+
+    if _should_use_dolly_marker_mode(
+        settings,
+        detection_mode=detection_mode,
+        already_cropped=already_cropped,
+        crop_bounds=crop_bounds,
+        frame_width=frame_width,
+        frame_height=frame_height,
+    ):
+        dolly_output = detect_dolly_marker_on_table(
+            validated_image,
+            game_profile=game_profile,
+            crop_bounds=crop_bounds,
+            source_frame_size=source_frame_size,
+        )
+        if not return_cell_crop:
+            dolly_output.pop("cell_crop_bgr", None)
+        return dolly_output
+
     preprocessing_config = settings.get("preprocessing") if isinstance(settings.get("preprocessing"), dict) else None
     auto_threshold = float(
         settings.get(
@@ -467,6 +515,7 @@ def recognize_result(
         "detected_number": detected_number,
         "confidence": round(confidence, 2),
         "recognition_method": recognition_method,
+        "detection_mode": "ocr_badge",
         "processing_time_ms": elapsed_ms,
         "validation_status": validation_status,
         "raw_text": raw_text,
@@ -474,6 +523,8 @@ def recognize_result(
         "detected_color_hint": detected_color_hint,
         "warnings": warnings,
         "chip_occlusion_detected": chip_occlusion_detected,
+        "dolly_found": False,
+        "dolly_bbox_normalized": None,
     }
 
 
@@ -694,21 +745,33 @@ def analyze_robrun_table_frame(
     payout_columns_region = resolve_profile_region(game_profile, "payout_columns")
     chips_region = resolve_profile_region(game_profile, "chips")
 
-    # 1. Winning number strictly from the calibrated winning_number region (never the 1-36 grid).
-    winning_crop = crop_normalized_region(
-        validated_image,
-        winning_region["x"],
-        winning_region["y"],
-        winning_region["width"],
-        winning_region["height"],
-    )
-    winning_result = recognize_result(
-        winning_crop,
-        game_profile=game_profile,
-        already_cropped=True,
-        source_frame_size=(frame_width, frame_height),
-        recognition_adapter=recognition_adapter,
-    )
+    # 1. Winning number: dolly marker mode scans the full perspective table; OCR mode crops the banner box.
+    profile_settings = extract_recognition_settings(game_profile)
+    if str(profile_settings.get("detection_mode") or "ocr_badge").strip().lower() == "dolly_marker":
+        winning_result = recognize_result(
+            validated_image,
+            game_profile=game_profile,
+            already_cropped=False,
+            source_frame_size=(frame_width, frame_height),
+            recognition_adapter=recognition_adapter,
+            detection_mode="dolly_marker",
+        )
+    else:
+        winning_crop = crop_normalized_region(
+            validated_image,
+            winning_region["x"],
+            winning_region["y"],
+            winning_region["width"],
+            winning_region["height"],
+        )
+        winning_result = recognize_result(
+            winning_crop,
+            game_profile=game_profile,
+            already_cropped=True,
+            source_frame_size=(frame_width, frame_height),
+            recognition_adapter=recognition_adapter,
+            detection_mode="ocr_badge",
+        )
 
     # 2. Countdown timer (top center) and Total Bet (top right).
     numeric_ocr_adapter = (

@@ -1,5 +1,7 @@
 export type RouletteVariantType = "european" | "american" | "custom";
 
+export type DetectionModeType = "dolly_marker" | "ocr_badge";
+
 export type RouletteColorType = "red" | "black" | "green";
 
 export type SessionStatusType = "active" | "paused" | "ended";
@@ -91,6 +93,9 @@ export interface RecognitionThresholdsSettings {
 }
 
 export interface GameProfileRecognitionSettings {
+  detection_mode?: DetectionModeType;
+  table_quad?: [number, number][];
+  zero_column_ratio?: number;
   preprocessing?: RecognitionPreprocessingSettings;
   thresholds?: RecognitionThresholdsSettings;
   auto_accept_threshold?: number;
@@ -184,6 +189,9 @@ export interface RecognitionProcessFrameResponse {
   detected_number: string | null;
   confidence: number;
   recognition_method: string;
+  detection_mode?: DetectionModeType | string;
+  dolly_found?: boolean;
+  dolly_bbox_normalized?: NormalizedRegionBox | null;
   processing_time_ms: number;
   validation_status: string;
   raw_text?: string | null;
@@ -519,6 +527,9 @@ export interface RememberedScreenLayoutRecord {
   secondary_regions?: Partial<
     Record<Exclude<RobRunRegionKey, "winning_number">, NormalizedRegionBox>
   >;
+  detection_mode?: DetectionModeType | string | null;
+  table_quad?: [number, number][] | null;
+  zero_column_ratio?: number | null;
   source_label?: string | null;
   updated_at?: string | null;
 }

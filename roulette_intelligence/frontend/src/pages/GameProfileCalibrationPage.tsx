@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { Copy, Plus, Save, Trash2 } from "lucide-react";
+import { Copy, Plus, RotateCcw, Save, Trash2 } from "lucide-react";
 import {
+  DetectionModeType,
   GameProfilePayload,
   GameProfileRecord,
   NormalizedRegionBox,
@@ -9,10 +10,24 @@ import {
 } from "../types/rouletteDomainTypes";
 import { rouletteApiClient } from "../services/rouletteIntelligenceApiClient";
 import {
+  extractProfileDetectionMode,
   extractProfileRegions,
+  extractProfileTableQuad,
+  extractProfileZeroColumnRatio,
   useLiveMonitoring,
 } from "../context/LiveMonitoringContext";
+import {
+  DEFAULT_ROBRUN_TABLE_QUAD,
+  normalizeTableQuad,
+} from "../components/InteractiveTableQuadCalibrator";
 import { ROBRUN_REGION_DEFINITIONS } from "../utils/rouletteNumberClassification";
+
+const QUAD_CORNER_LABELS = [
+  "TL (Square 3)",
+  "TR (Square 36)",
+  "BR (Square 34)",
+  "BL (Square 1)",
+];
 
 export const GameProfileCalibrationPage: React.FC = () => {
   const {
@@ -31,6 +46,11 @@ export const GameProfileCalibrationPage: React.FC = () => {
   const [screenWidth, setScreenWidth] = useState<number>(1280);
   const [screenHeight, setScreenHeight] = useState<number>(598);
   const [calibrationStatus, setCalibrationStatus] = useState<string>("uncalibrated");
+  const [detectionMode, setDetectionMode] = useState<DetectionModeType>("dolly_marker");
+  const [tableQuad, setTableQuad] = useState<[number, number][]>(() =>
+    DEFAULT_ROBRUN_TABLE_QUAD.map(([x, y]) => [x, y])
+  );
+  const [zeroColumnRatio, setZeroColumnRatio] = useState<number>(1.0);
   const [regions, setRegions] = useState<Partial<Record<RobRunRegionKey, NormalizedRegionBox>>>({});
 
   // Preprocessing & thresholds
@@ -55,6 +75,9 @@ export const GameProfileCalibrationPage: React.FC = () => {
     setScreenWidth(profile.screen_width);
     setScreenHeight(profile.screen_height);
     setCalibrationStatus(profile.calibration_status);
+    setDetectionMode(extractProfileDetectionMode(profile));
+    setTableQuad(extractProfileTableQuad(profile));
+    setZeroColumnRatio(extractProfileZeroColumnRatio(profile));
     setRegions(extractProfileRegions(profile));
 
     const prep = profile.recognition_settings?.preprocessing;
@@ -104,6 +127,12 @@ export const GameProfileCalibrationPage: React.FC = () => {
       .map((item) => item.trim())
       .filter(Boolean);
 
+    const existingProfile = profiles.find((item) => item.id === selectedProfileId) ?? null;
+    const safeQuad = normalizeTableQuad(tableQuad);
+    const safeZeroRatio = Number.isFinite(zeroColumnRatio)
+      ? Math.max(0.2, Math.min(2.0, zeroColumnRatio))
+      : 1.0;
+
     return {
       name: (overrideName ?? name).trim(),
       game_identifier: gameIdentifier.trim() || "custom_roulette",
@@ -114,9 +143,13 @@ export const GameProfileCalibrationPage: React.FC = () => {
       region_y: winning.y,
       region_width: winning.width,
       region_height: winning.height,
-      display_format: "banner",
+      display_format: detectionMode === "dolly_marker" ? "dolly_table" : "banner",
       calibration_status: calibrationStatus,
       recognition_settings: {
+        ...(existingProfile?.recognition_settings ?? {}),
+        detection_mode: detectionMode,
+        table_quad: safeQuad,
+        zero_column_ratio: safeZeroRatio,
         preprocessing: {
           grayscale,
           clahe_contrast: claheContrast,
@@ -176,6 +209,9 @@ export const GameProfileCalibrationPage: React.FC = () => {
     setScreenWidth(1920);
     setScreenHeight(1080);
     setCalibrationStatus("uncalibrated");
+    setDetectionMode("ocr_badge");
+    setTableQuad(DEFAULT_ROBRUN_TABLE_QUAD.map(([x, y]) => [x, y]));
+    setZeroColumnRatio(1.0);
     setRegions({
       winning_number: { x: 0.42, y: 0.05, width: 0.16, height: 0.14 },
     });
@@ -208,6 +244,21 @@ export const GameProfileCalibrationPage: React.FC = () => {
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Failed to delete profile.");
     }
+  };
+
+  const updateQuadCornerCoordinate = (
+    cornerIndex: number,
+    axisIndex: 0 | 1,
+    numericValue: number
+  ) => {
+    const safeValue = Math.max(0, Math.min(1, Number.isFinite(numericValue) ? numericValue : 0));
+    setTableQuad((previous) => {
+      const normalized = normalizeTableQuad(previous);
+      return normalized.map((point, index) => {
+        if (index !== cornerIndex) return [point[0], point[1]];
+        return axisIndex === 0 ? [safeValue, point[1]] : [point[0], safeValue];
+      });
+    });
   };
 
   const updateRegionCoordinate = (
@@ -289,7 +340,10 @@ export const GameProfileCalibrationPage: React.FC = () => {
                   </span>
                 </div>
                 <div className="mt-1 flex items-center justify-between text-[11px] text-[#8B98AB] tabular-nums-mono">
-                  <span className="uppercase">{profile.roulette_variant}</span>
+                  <span className="uppercase">
+                    {profile.roulette_variant} ·{" "}
+                    {extractProfileDetectionMode(profile) === "dolly_marker" ? "DOLLY" : "OCR"}
+                  </span>
                   <span>
                     {profile.screen_width}×{profile.screen_height}
                   </span>
@@ -337,6 +391,144 @@ export const GameProfileCalibrationPage: React.FC = () => {
                 Save Profile
               </button>
             </div>
+          </div>
+
+          {/* Detection Mode Segmented Selector */}
+          <div className="rounded border border-[#263040] bg-[#0A0D12] p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-[11px] font-semibold uppercase tracking-wider text-[#E6ECF5]">
+                  Winning Number Detection Mode
+                </h4>
+                <p className="text-[11px] text-[#8B98AB]">
+                  Use Golden Dolly for ROB RUN&apos;s 3D metallic pawn marker on the green felt, or
+                  Number Popup (OCR) for games with a winning number banner.
+                </p>
+              </div>
+              <div
+                role="tablist"
+                aria-label="Profile Detection Mode"
+                className="inline-flex rounded-md border border-[#263040] bg-[#131820] p-0.5"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={detectionMode === "dolly_marker"}
+                  onClick={() => setDetectionMode("dolly_marker")}
+                  className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    detectionMode === "dolly_marker"
+                      ? "bg-[#F5C542] text-[#0A0D12]"
+                      : "text-[#8B98AB] hover:text-[#E6ECF5]"
+                  }`}
+                >
+                  Golden Dolly (ROB RUN Table)
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={detectionMode === "ocr_badge"}
+                  onClick={() => setDetectionMode("ocr_badge")}
+                  className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    detectionMode === "ocr_badge"
+                      ? "bg-[#16A34A] text-white"
+                      : "text-[#8B98AB] hover:text-[#E6ECF5]"
+                  }`}
+                >
+                  Number Popup (OCR)
+                </button>
+              </div>
+            </div>
+
+            {detectionMode === "dolly_marker" && (
+              <div className="space-y-2.5 border-t border-[#263040] pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-[#F5C542]">
+                    4-Corner 1–36 Table Quad (Normalized 0.000 – 1.000)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTableQuad(DEFAULT_ROBRUN_TABLE_QUAD.map(([x, y]) => [x, y]));
+                      setZeroColumnRatio(1.0);
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-[#F5C542]/40 bg-[#F5C542]/10 px-2 py-0.5 text-[11px] font-semibold text-[#F5C542] hover:bg-[#F5C542]/20"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Reset ROB RUN Default
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {QUAD_CORNER_LABELS.map((label, cornerIndex) => {
+                    const [xVal, yVal] = normalizeTableQuad(tableQuad)[cornerIndex];
+                    return (
+                      <div
+                        key={label}
+                        className="flex items-center justify-between gap-2 rounded border border-[#263040] bg-[#131820] px-2.5 py-1.5 text-xs"
+                      >
+                        <span className="font-medium text-[#E6ECF5]">{label}</span>
+                        <div className="flex items-center gap-1.5">
+                          <label className="flex items-center gap-1 text-[10px] text-[#8B98AB]">
+                            X
+                            <input
+                              type="number"
+                              step="0.005"
+                              min="0"
+                              max="1"
+                              value={Number(xVal.toFixed(4))}
+                              onChange={(event) =>
+                                updateQuadCornerCoordinate(
+                                  cornerIndex,
+                                  0,
+                                  Number(event.target.value)
+                                )
+                              }
+                              className="w-20 rounded border border-[#263040] bg-[#0A0D12] px-1.5 py-0.5 text-xs tabular-nums-mono text-[#E6ECF5]"
+                            />
+                          </label>
+                          <label className="flex items-center gap-1 text-[10px] text-[#8B98AB]">
+                            Y
+                            <input
+                              type="number"
+                              step="0.005"
+                              min="0"
+                              max="1"
+                              value={Number(yVal.toFixed(4))}
+                              onChange={(event) =>
+                                updateQuadCornerCoordinate(
+                                  cornerIndex,
+                                  1,
+                                  Number(event.target.value)
+                                )
+                              }
+                              className="w-20 rounded border border-[#263040] bg-[#0A0D12] px-1.5 py-0.5 text-xs tabular-nums-mono text-[#E6ECF5]"
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+                  <label className="flex items-center gap-2 text-[#8B98AB]">
+                    <span>Zero Column Width Ratio (left of 1–3)</span>
+                    <input
+                      type="number"
+                      step="0.05"
+                      min="0.4"
+                      max="1.8"
+                      value={Number(zeroColumnRatio.toFixed(2))}
+                      onChange={(event) => setZeroColumnRatio(Number(event.target.value))}
+                      className="w-20 rounded border border-[#263040] bg-[#131820] px-2 py-1 text-xs tabular-nums-mono text-[#E6ECF5]"
+                    />
+                  </label>
+                  <span className="text-[11px] text-[#8B98AB]">
+                    Tip: Drag corners visually over your live share screen in Live Monitor.
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

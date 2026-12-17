@@ -10,6 +10,7 @@ import {
   BankrollOverviewResponse,
   BetCategoryType,
   BetRecord,
+  DetectionModeType,
   DistributionBucketItem,
   GameProfilePayload,
   GameProfileRecord,
@@ -367,6 +368,25 @@ function normalizeRecognitionFrameResponse(
   const detectedNumber =
     (lifecycleDecision.detected_number ?? recognition.detected_number ?? null) as string | null;
 
+  const rawDollyBox = (recognition.dolly_bbox_normalized ??
+    raw.dolly_bbox_normalized ??
+    null) as Record<string, unknown> | null;
+  const parsedDollyBox: NormalizedRegionBox | null =
+    rawDollyBox &&
+    typeof rawDollyBox.x === "number" &&
+    typeof rawDollyBox.y === "number" &&
+    typeof rawDollyBox.width === "number" &&
+    typeof rawDollyBox.height === "number"
+      ? {
+          x: rawDollyBox.x,
+          y: rawDollyBox.y,
+          width: rawDollyBox.width,
+          height: rawDollyBox.height,
+        }
+      : null;
+
+  const rawDollyFound = recognition.dolly_found ?? raw.dolly_found;
+
   return {
     detector_state: String(
       detectorStatus.detector_state ?? lifecycleDecision.detector_state ?? "IDLE"
@@ -380,6 +400,13 @@ function normalizeRecognitionFrameResponse(
     detected_number: detectedNumber !== null ? String(detectedNumber) : null,
     confidence: Number(recognition.confidence ?? 0),
     recognition_method: String(recognition.recognition_method ?? "idle"),
+    detection_mode: recognition.detection_mode
+      ? String(recognition.detection_mode)
+      : raw.detection_mode
+      ? String(raw.detection_mode)
+      : undefined,
+    dolly_found: typeof rawDollyFound === "boolean" ? rawDollyFound : undefined,
+    dolly_bbox_normalized: parsedDollyBox,
     processing_time_ms: Number(recognition.processing_time_ms ?? 0),
     validation_status: String(recognition.validation_status ?? "unreadable"),
     raw_text: recognition.raw_text ? String(recognition.raw_text) : null,
@@ -556,6 +583,9 @@ export const rouletteApiClient = {
       secondary_regions?: Partial<
         Record<Exclude<RobRunRegionKey, "winning_number">, NormalizedRegionBox>
       >;
+      table_quad?: [number, number][];
+      zero_column_ratio?: number;
+      detection_mode?: DetectionModeType;
       source_label?: string;
     }
   ): Promise<Record<string, unknown>> {
@@ -691,6 +721,8 @@ export const rouletteApiClient = {
     force_capture?: boolean;
     screen_width?: number;
     screen_height?: number;
+    crop_bounds?: NormalizedRegionBox | null;
+    detection_mode?: DetectionModeType;
   }): Promise<RecognitionProcessFrameResponse> {
     const raw = await requestJson<Record<string, unknown>>("/api/recognition/process-frame", {
       method: "POST",
@@ -704,6 +736,8 @@ export const rouletteApiClient = {
         run_table_analysis: Boolean(payload.full_frame_base64),
         frame_width: payload.screen_width ?? null,
         frame_height: payload.screen_height ?? null,
+        crop_bounds: payload.crop_bounds ?? null,
+        detection_mode: payload.detection_mode ?? null,
       }),
     });
     return normalizeRecognitionFrameResponse(raw);
@@ -715,6 +749,8 @@ export const rouletteApiClient = {
     profile_id: number;
     screen_width?: number;
     screen_height?: number;
+    crop_bounds?: NormalizedRegionBox | null;
+    detection_mode?: DetectionModeType;
   }): Promise<RecognitionProcessFrameResponse> {
     const raw = await requestJson<Record<string, unknown>>("/api/recognition/test-crop", {
       method: "POST",
@@ -726,6 +762,8 @@ export const rouletteApiClient = {
         run_table_analysis: Boolean(payload.full_frame_base64),
         frame_width: payload.screen_width ?? null,
         frame_height: payload.screen_height ?? null,
+        crop_bounds: payload.crop_bounds ?? null,
+        detection_mode: payload.detection_mode ?? null,
       }),
     });
     return normalizeRecognitionFrameResponse(raw);

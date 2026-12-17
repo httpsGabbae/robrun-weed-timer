@@ -21,8 +21,10 @@ import {
   ROBRUN_REGION_DEFINITIONS,
 } from "../utils/rouletteNumberClassification";
 import { InteractiveRegionCalibrator } from "../components/InteractiveRegionCalibrator";
+import { InteractiveTableQuadCalibrator } from "../components/InteractiveTableQuadCalibrator";
 import { RouletteNumberBadge } from "../components/RouletteNumberBadge";
 import { RouletteNumberSelectorKeypad } from "../components/RouletteNumberSelectorKeypad";
+import { buildScreenshotImageUrl } from "../services/rouletteIntelligenceApiClient";
 
 export const LiveScreenMonitorPage: React.FC = () => {
   const {
@@ -35,6 +37,11 @@ export const LiveScreenMonitorPage: React.FC = () => {
     updateCaptureConfig,
     draftRegions,
     setDraftRegionBox,
+    draftDetectionMode,
+    setDraftDetectionMode,
+    draftTableQuad,
+    setDraftTableQuad,
+    draftZeroColumnRatio,
     saveDraftCalibrationToProfile,
     setLiveVideoDimensions,
     autoRecalledLayoutNotice,
@@ -77,6 +84,17 @@ export const LiveScreenMonitorPage: React.FC = () => {
   const totalVariantSlots = activeProfile?.roulette_variant === "american" ? 38 : 37;
   const learnedTemplateCount = templateBankSummary?.total_templates ?? 0;
   const coveredNumbersCount = templateBankSummary?.covered_count ?? 0;
+
+  const isDollyMode = draftDetectionMode === "dolly_marker";
+  const isDollyCurrentlyDetected =
+    isDollyMode &&
+    Boolean(latestRecognition?.dolly_found) &&
+    Boolean(latestRecognition?.detected_number);
+  const detectedDollyScreenshotUrl =
+    isDollyMode && latestRecognition?.dolly_found
+      ? buildScreenshotImageUrl(latestRecognition.screenshot_path)
+      : null;
+  const activeCropPreviewSrc = detectedDollyScreenshotUrl ?? croppedPreviewDataUrl;
 
   const handleSaveCalibration = async () => {
     setIsBusyAction(true);
@@ -266,13 +284,70 @@ export const LiveScreenMonitorPage: React.FC = () => {
 
       {/* 3-Column Industrial Console */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        {/* LEFT COLUMN (5 cols): Live Video Preview + Interactive Region Calibrator + Crop Preview */}
+        {/* LEFT COLUMN (5 cols): Live Video Preview + Interactive Calibrator + Crop Preview */}
         <div className="xl:col-span-5 space-y-4">
           <div className="rounded-lg border border-[#263040] bg-[#131820] p-4 space-y-3">
+            {/* Detection Mode Segmented Toggle */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#263040] pb-2.5">
+              <div
+                role="tablist"
+                aria-label="Detection Mode"
+                className="inline-flex rounded-md border border-[#263040] bg-[#0A0D12] p-0.5"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isDollyMode}
+                  onClick={() => setDraftDetectionMode("dolly_marker")}
+                  className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    isDollyMode
+                      ? "bg-[#F5C542] text-[#0A0D12]"
+                      : "text-[#8B98AB] hover:text-[#E6ECF5]"
+                  }`}
+                >
+                  Golden Dolly (ROB RUN Table)
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!isDollyMode}
+                  onClick={() => setDraftDetectionMode("ocr_badge")}
+                  className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    !isDollyMode
+                      ? "bg-[#16A34A] text-white"
+                      : "text-[#8B98AB] hover:text-[#E6ECF5]"
+                  }`}
+                >
+                  Number Popup (OCR)
+                </button>
+              </div>
+
+              {isDollyMode && (
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-[11px] font-bold uppercase tracking-wide tabular-nums-mono ${
+                    isDollyCurrentlyDetected
+                      ? "border-[#16A34A]/50 bg-[#16A34A]/15 text-[#16A34A]"
+                      : "border-[#263040] bg-[#1A212C] text-[#8B98AB]"
+                  }`}
+                >
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      isDollyCurrentlyDetected ? "bg-[#16A34A]" : "bg-[#4B5563]"
+                    }`}
+                  />
+                  {isDollyCurrentlyDetected
+                    ? `DOLLY ON #${latestRecognition?.detected_number}`
+                    : "WAITING FOR DOLLY"}
+                </span>
+              )}
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-[#E6ECF5]">
-                  Screen Preview & Region Calibration
+                  {isDollyMode
+                    ? "Screen Preview & 4-Corner Table Calibration"
+                    : "Screen Preview & Region Calibration"}
                 </h3>
                 {autoRecalledLayoutNotice && (
                   <span className="inline-flex items-center gap-1 rounded border border-[#16A34A]/50 bg-[#16A34A]/15 px-2 py-0.5 text-[10px] font-semibold tabular-nums-mono text-[#16A34A]">
@@ -285,46 +360,76 @@ export const LiveScreenMonitorPage: React.FC = () => {
                   </span>
                 )}
               </div>
-              <select
-                value={selectedRegionKey}
-                onChange={(event) => setSelectedRegionKey(event.target.value as RobRunRegionKey)}
-                className="rounded border border-[#263040] bg-[#0A0D12] px-2.5 py-1 text-xs text-[#E6ECF5]"
-              >
-                {ROBRUN_REGION_DEFINITIONS.map((region) => (
-                  <option key={region.key} value={region.key}>
-                    Calibrate: {region.label}
-                  </option>
-                ))}
-              </select>
+              {!isDollyMode && (
+                <select
+                  value={selectedRegionKey}
+                  onChange={(event) => setSelectedRegionKey(event.target.value as RobRunRegionKey)}
+                  className="rounded border border-[#263040] bg-[#0A0D12] px-2.5 py-1 text-xs text-[#E6ECF5]"
+                >
+                  {ROBRUN_REGION_DEFINITIONS.map((region) => (
+                    <option key={region.key} value={region.key}>
+                      Calibrate: {region.label}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
 
-            <InteractiveRegionCalibrator
-              mediaStream={mediaStream}
-              regions={draftRegions}
-              activeRegionKey={selectedRegionKey}
-              onChangeRegion={setDraftRegionBox}
-              onVideoDimensionsChange={setLiveVideoDimensions}
-              calibratedWidth={activeProfile?.screen_width}
-              calibratedHeight={activeProfile?.screen_height}
-            />
+            {isDollyMode ? (
+              <InteractiveTableQuadCalibrator
+                mediaStream={mediaStream}
+                tableQuad={draftTableQuad}
+                onChangeQuad={setDraftTableQuad}
+                detectedDollyBox={
+                  isDollyCurrentlyDetected ? latestRecognition?.dolly_bbox_normalized ?? null : null
+                }
+                detectedNumber={
+                  isDollyCurrentlyDetected ? latestRecognition?.detected_number ?? null : null
+                }
+                zeroColumnRatio={draftZeroColumnRatio}
+                onVideoDimensionsChange={setLiveVideoDimensions}
+                calibratedWidth={activeProfile?.screen_width}
+                calibratedHeight={activeProfile?.screen_height}
+              />
+            ) : (
+              <InteractiveRegionCalibrator
+                mediaStream={mediaStream}
+                regions={draftRegions}
+                activeRegionKey={selectedRegionKey}
+                onChangeRegion={setDraftRegionBox}
+                onVideoDimensionsChange={setLiveVideoDimensions}
+                calibratedWidth={activeProfile?.screen_width}
+                calibratedHeight={activeProfile?.screen_height}
+              />
+            )}
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="rounded border border-[#263040] bg-[#0A0D12] p-2.5">
                 <div className="mb-1.5 flex items-center justify-between text-[10px] uppercase tracking-wider text-[#8B98AB]">
-                  <span>Cropped Winning Region</span>
+                  <span>
+                    {isDollyMode
+                      ? detectedDollyScreenshotUrl
+                        ? "Detected Dolly Crop Preview"
+                        : "Cropped Table Preview"
+                      : "Cropped Winning Region"}
+                  </span>
                   <span className="tabular-nums-mono">
                     Sent {sentFrameCount} · Skipped {skippedUnchangedFrameCount}
                   </span>
                 </div>
-                {croppedPreviewDataUrl ? (
+                {activeCropPreviewSrc ? (
                   <img
-                    src={croppedPreviewDataUrl}
-                    alt="Live cropped winning number region"
+                    src={activeCropPreviewSrc}
+                    alt={
+                      isDollyMode
+                        ? "Detected golden dolly or cropped roulette table preview"
+                        : "Live cropped winning number region"
+                    }
                     className="h-24 w-full rounded border border-[#263040] object-contain bg-black"
                   />
                 ) : (
                   <div className="flex h-24 items-center justify-center rounded border border-dashed border-[#263040] text-[11px] text-[#8B98AB]">
-                    Awaiting live frame crop
+                    {isDollyMode ? "Awaiting live table crop" : "Awaiting live frame crop"}
                   </div>
                 )}
               </div>

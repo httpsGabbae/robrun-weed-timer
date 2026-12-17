@@ -21,7 +21,10 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 from configure_app_paths_and_settings import (
+    DEFAULT_DOLLY_COLOR_PROFILE,
     DEFAULT_ROBRUN_RECOGNITION_SETTINGS,
+    DEFAULT_ROBRUN_TABLE_QUAD,
+    DEFAULT_ZERO_COLUMN_RATIO,
     ensure_storage_directories,
     get_database_url,
 )
@@ -320,6 +323,22 @@ def seed_default_user_and_robrun_profile(database_session: Session) -> dict[str,
         )
         database_session.add(existing_profile)
         database_session.flush()
+
+    # Backfill dolly-marker settings onto existing ROB RUN profiles on upgrade without overwriting data.
+    all_profiles = list(database_session.execute(select(GameProfile)).scalars().all())
+    for profile in all_profiles:
+        identifier_lower = (profile.game_identifier or "").strip().lower()
+        if not identifier_lower.startswith("robrun_roulette"):
+            continue
+        current_settings = deepcopy(profile.recognition_settings or {})
+        existing_quad = current_settings.get("table_quad")
+        has_valid_quad = isinstance(existing_quad, list) and len(existing_quad) == 4
+        if not has_valid_quad:
+            current_settings["table_quad"] = deepcopy(DEFAULT_ROBRUN_TABLE_QUAD)
+            current_settings.setdefault("zero_column_ratio", DEFAULT_ZERO_COLUMN_RATIO)
+            current_settings.setdefault("dolly_color_profile", deepcopy(DEFAULT_DOLLY_COLOR_PROFILE))
+            current_settings["detection_mode"] = "dolly_marker"
+            profile.recognition_settings = current_settings
 
     database_session.commit()
     return {
