@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, Download, Pause, Play, Plus, Square } from "lucide-react";
 import { SessionAnalyticsSummaryItem } from "../types/rouletteDomainTypes";
-import { rouletteApiClient } from "../services/rouletteIntelligenceApiClient";
+import {
+  buildAuthenticatedAssetUrl,
+  rouletteApiClient,
+} from "../services/rouletteIntelligenceApiClient";
 import { useLiveMonitoring } from "../context/LiveMonitoringContext";
 import {
   formatCurrencyAmount,
@@ -99,7 +102,7 @@ export const SessionManagementPage: React.FC = () => {
         </div>
 
         <a
-          href="/api/exports/sessions.csv"
+          href={buildAuthenticatedAssetUrl("/api/exports/sessions.csv")}
           download
           className="inline-flex items-center gap-1.5 rounded border border-[#263040] bg-[#1A212C] px-3.5 py-1.5 text-xs font-medium text-[#E6ECF5] hover:bg-[#263040]"
         >
@@ -351,7 +354,9 @@ export const SessionManagementPage: React.FC = () => {
                             </button>
                           )}
                           <a
-                            href={`/api/exports/spins.csv?session_id=${session.id}`}
+                            href={buildAuthenticatedAssetUrl(
+                              `/api/exports/spins.csv?session_id=${session.id}`
+                            )}
                             download
                             className="rounded border border-[#263040] bg-[#1A212C] p-1 text-[#8B98AB] hover:text-white"
                             title="Export session spins CSV"

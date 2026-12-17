@@ -8,7 +8,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { Check, CheckCircle2, Download, ShieldAlert, XCircle } from "lucide-react";
+import { Check, CheckCircle2, Download, ShieldAlert, Sparkles, XCircle } from "lucide-react";
 import {
   LearningAccuracyMetrics,
   LearningEvaluationReport,
@@ -16,6 +16,7 @@ import {
   LearningSampleRecord,
 } from "../types/rouletteDomainTypes";
 import {
+  buildAuthenticatedAssetUrl,
   buildScreenshotImageUrl,
   rouletteApiClient,
 } from "../services/rouletteIntelligenceApiClient";
@@ -26,7 +27,12 @@ import { RouletteNumberBadge } from "../components/RouletteNumberBadge";
 const MILESTONE_TARGETS = [0, 25, 50, 75, 100];
 
 export const LearningCenterDatasetPage: React.FC = () => {
-  const { activeProfile, dataRefreshToken, triggerGlobalDataRefresh } = useLiveMonitoring();
+  const {
+    activeProfile,
+    templateBankSummary,
+    dataRefreshToken,
+    triggerGlobalDataRefresh,
+  } = useLiveMonitoring();
 
   const [progress, setProgress] = useState<LearningProgressSummary | null>(null);
   const [samples, setSamples] = useState<LearningSampleRecord[]>([]);
@@ -91,6 +97,10 @@ export const LearningCenterDatasetPage: React.FC = () => {
   const verifiedCount = progress?.verified_count ?? 0;
   const targetCount = progress?.target_count ?? 100;
   const progressPercent = Math.min(100, (verifiedCount / Math.max(1, targetCount)) * 100);
+  const totalVariantSlots = activeProfile?.roulette_variant === "american" ? 38 : 37;
+  const learnedTemplateCount = templateBankSummary?.total_templates ?? 0;
+  const coveredNumbers = templateBankSummary?.covered_numbers ?? [];
+  const coveredNumbersCount = templateBankSummary?.covered_count ?? coveredNumbers.length;
 
   const displayedSamples = samples.filter((sample) => {
     if (sampleTab === "unverified") return !sample.is_verified;
@@ -112,13 +122,58 @@ export const LearningCenterDatasetPage: React.FC = () => {
         </div>
 
         <a
-          href="/api/exports/dataset.zip"
+          href={buildAuthenticatedAssetUrl("/api/exports/dataset.zip")}
           download
           className="inline-flex items-center gap-1.5 rounded bg-[#16A34A] px-3.5 py-1.5 text-xs font-semibold text-white hover:brightness-110"
         >
           <Download className="h-3.5 w-3.5" />
           Export Labeled Dataset ZIP
         </a>
+      </div>
+
+      {/* Continuous Template Bank Card */}
+      <div className="rounded-lg border border-[#16A34A]/35 bg-[#131820] p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 rounded border border-[#16A34A]/50 bg-[#16A34A]/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#16A34A]">
+              <Sparkles className="h-3 w-3" />
+              Continuous Template Bank
+            </span>
+            <span className="text-xs tabular-nums-mono text-[#E6ECF5]">
+              <strong>{learnedTemplateCount}</strong> learned{" "}
+              {learnedTemplateCount === 1 ? "template" : "templates"} across{" "}
+              <strong>
+                {coveredNumbersCount}/{totalVariantSlots}
+              </strong>{" "}
+              numbers · Auto-updates on every verified spin
+            </span>
+          </div>
+          {templateBankSummary?.last_refreshed_at && (
+            <span className="text-[11px] tabular-nums-mono text-[#8B98AB]">
+              Synced {formatTimestampCompact(templateBankSummary.last_refreshed_at)}
+            </span>
+          )}
+        </div>
+        <p className="text-xs text-[#8B98AB]">
+          Every confirmed or corrected spin immediately updates this profile&apos;s live template
+          bank so future share-screen sessions recognize matching number badges faster and more
+          accurately.
+        </p>
+        {coveredNumbers.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+            <span className="text-[10px] uppercase tracking-wider text-[#8B98AB]">
+              Covered numbers:
+            </span>
+            {coveredNumbers.slice(0, 24).map((num) => (
+              <RouletteNumberBadge key={num} winningNumber={num} size="sm" />
+            ))}
+            {coveredNumbers.length > 24 && (
+              <span className="text-[11px] tabular-nums-mono text-[#8B98AB]">
+                +{coveredNumbers.length - 24} more
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       {errorMessage && (

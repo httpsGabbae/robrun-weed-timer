@@ -411,12 +411,22 @@ def recognize_result(
     active_adapter = recognition_adapter or get_default_recognition_adapter(
         templates_directory=templates_directory if isinstance(templates_directory, str) else None
     )
+    raw_profile_id = read_profile_field(game_profile, "id", None)
+    resolved_profile_id = int(raw_profile_id) if raw_profile_id is not None else None
 
-    adapter_output = active_adapter.recognize(
-        cropped_region,
-        valid_numbers,
-        preprocessing_config=preprocessing_config,
-    )
+    if isinstance(active_adapter, CombinedRecognitionAdapter):
+        adapter_output = active_adapter.recognize(
+            cropped_region,
+            valid_numbers,
+            preprocessing_config=preprocessing_config,
+            profile_id=resolved_profile_id,
+        )
+    else:
+        adapter_output = active_adapter.recognize(
+            cropped_region,
+            valid_numbers,
+            preprocessing_config=preprocessing_config,
+        )
 
     warnings.extend(adapter_output.get("warnings", []))
     adapter_status = adapter_output.get("status", "unreadable")

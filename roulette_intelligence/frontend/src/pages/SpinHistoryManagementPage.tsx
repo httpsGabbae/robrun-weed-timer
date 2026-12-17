@@ -1,7 +1,10 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Download, Eye, Plus, Search, X } from "lucide-react";
 import { RouletteSpinRecord } from "../types/rouletteDomainTypes";
-import { rouletteApiClient } from "../services/rouletteIntelligenceApiClient";
+import {
+  buildAuthenticatedAssetUrl,
+  rouletteApiClient,
+} from "../services/rouletteIntelligenceApiClient";
 import { useLiveMonitoring } from "../context/LiveMonitoringContext";
 import {
   classifyRouletteNumber,
@@ -136,11 +139,11 @@ export const SpinHistoryManagementPage: React.FC = () => {
             Manual Spin Entry
           </button>
           <a
-            href={
+            href={buildAuthenticatedAssetUrl(
               selectedSessionFilter === "all"
                 ? "/api/exports/spins.csv"
                 : `/api/exports/spins.csv?session_id=${selectedSessionFilter}`
-            }
+            )}
             download
             className="inline-flex items-center gap-1.5 rounded border border-[#263040] bg-[#1A212C] px-3.5 py-1.5 text-xs font-medium text-[#E6ECF5] hover:bg-[#263040]"
           >

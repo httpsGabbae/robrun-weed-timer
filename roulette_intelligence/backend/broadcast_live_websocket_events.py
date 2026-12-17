@@ -19,6 +19,20 @@ class LiveWebsocketEventHub:
     def connection_count(self) -> int:
         return len(self._active_connections)
 
+    async def send_heartbeat_ping(self, websocket: WebSocket) -> bool:
+        try:
+            await websocket.send_json(
+                {
+                    "event_type": "ping",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "payload": {"status": "heartbeat"},
+                }
+            )
+            return True
+        except Exception:
+            self._active_connections.discard(websocket)
+            return False
+
     async def broadcast_event(self, event_type: str, payload: dict[str, Any]) -> None:
         if not self._active_connections:
             return

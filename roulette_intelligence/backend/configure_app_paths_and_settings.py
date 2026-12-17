@@ -1,3 +1,4 @@
+import hashlib
 import os
 from pathlib import Path
 from typing import Any
@@ -49,8 +50,12 @@ DEFAULT_ROBRUN_RECOGNITION_SETTINGS: dict[str, Any] = {
 }
 
 
+DEFAULT_MAX_SCREENSHOT_STORAGE_MB = 200.0
+DEFAULT_MAX_TEMPLATES_PER_NUMBER = 5
+
+
 def get_data_directory() -> Path:
-    configured_path = os.environ.get("ROULETTE_DATA_DIR")
+    configured_path = os.environ.get("ROULETTE_DATA_DIR") or os.environ.get("DATA_DIR")
     if configured_path:
         return Path(configured_path).resolve()
     return PROJECT_ROOT_DIRECTORY / "data"
@@ -102,3 +107,71 @@ def ensure_storage_directories() -> dict[str, Path]:
         "screenshots": screenshots_directory,
         "backups": backups_directory,
     }
+
+
+def get_cors_allowed_origins() -> list[str]:
+    merged_origins: list[str] = list(ALLOWED_CORS_ORIGINS)
+    raw_extra_origins = os.environ.get("ROULETTE_CORS_ORIGINS", "")
+    for candidate_origin in raw_extra_origins.split(","):
+        cleaned_origin = candidate_origin.strip().rstrip("/")
+        if cleaned_origin and cleaned_origin not in merged_origins:
+            merged_origins.append(cleaned_origin)
+    return merged_origins
+
+
+def get_cors_origin_regex() -> str | None:
+    raw_regex = os.environ.get("ROULETTE_CORS_ORIGIN_REGEX", "").strip()
+    return raw_regex or None
+
+
+def get_access_passcode() -> str:
+    return os.environ.get("ROULETTE_ACCESS_PASSCODE", "").strip()
+
+
+def is_passcode_auth_enabled() -> bool:
+    return bool(get_access_passcode())
+
+
+def get_auth_signing_secret() -> str:
+    configured_secret = os.environ.get("ROULETTE_AUTH_SECRET", "").strip()
+    if configured_secret:
+        return configured_secret
+    passcode = get_access_passcode()
+    seed_material = f"roulette-intelligence-auth-v1:{passcode or 'local-dev-unlocked'}"
+    return hashlib.sha256(seed_material.encode("utf-8")).hexdigest()
+
+
+def get_max_screenshot_storage_mb() -> float:
+    raw_value = os.environ.get("ROULETTE_MAX_SCREENSHOT_STORAGE_MB", "").strip()
+    if not raw_value:
+        return DEFAULT_MAX_SCREENSHOT_STORAGE_MB
+    try:
+        parsed_value = float(raw_value)
+        return parsed_value if parsed_value > 0.0 else DEFAULT_MAX_SCREENSHOT_STORAGE_MB
+    except ValueError:
+        return DEFAULT_MAX_SCREENSHOT_STORAGE_MB
+
+
+def get_max_templates_per_number() -> int:
+    raw_value = os.environ.get("ROULETTE_MAX_TEMPLATES_PER_NUMBER", "").strip()
+    if not raw_value:
+        return DEFAULT_MAX_TEMPLATES_PER_NUMBER
+    try:
+        parsed_value = int(raw_value)
+        return parsed_value if parsed_value >= 1 else DEFAULT_MAX_TEMPLATES_PER_NUMBER
+    except ValueError:
+        return DEFAULT_MAX_TEMPLATES_PER_NUMBER
+
+
+def calculate_screenshots_storage_used_mb() -> float:
+    screenshots_directory = get_screenshots_directory()
+    if not screenshots_directory.exists():
+        return 0.0
+    total_bytes = 0
+    for item in screenshots_directory.iterdir():
+        if item.is_file():
+            try:
+                total_bytes += item.stat().st_size
+            except OSError:
+                continue
+    return round(total_bytes / (1024.0 * 1024.0), 4)

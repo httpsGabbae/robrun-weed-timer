@@ -476,3 +476,64 @@ export interface LiveCaptureConfiguration {
   stabilityFrames: number;
   autoSendFullFrameForRobRun: boolean;
 }
+
+export interface AuthStatusResponse {
+  auth_enabled: boolean;
+  authenticated: boolean;
+  username: string | null;
+}
+
+export interface AuthLoginResponse {
+  token: string;
+  username: string;
+  auth_enabled: boolean;
+  expires_at?: number | string | null;
+}
+
+export interface BackendHealthStatusResponse {
+  status: string;
+  database?: string;
+  auth_enabled?: boolean;
+  storage_used_mb?: number;
+  storage_cap_mb?: number;
+}
+
+export interface TemplateBankSummary {
+  profile_id: number | null;
+  total_templates: number;
+  covered_numbers: string[];
+  covered_count: number;
+  template_counts_by_number: Record<string, number>;
+  last_refreshed_at: string | null;
+  auto_learn_active: boolean;
+}
+
+export interface RememberedScreenLayoutRecord {
+  screen_width: number;
+  screen_height: number;
+  aspect_ratio?: number;
+  region_x: number;
+  region_y: number;
+  region_width: number;
+  region_height: number;
+  secondary_regions?: Partial<
+    Record<Exclude<RobRunRegionKey, "winning_number">, NormalizedRegionBox>
+  >;
+  source_label?: string | null;
+  updated_at?: string | null;
+}
+
+export interface MatchScreenLayoutResponse {
+  matched: boolean;
+  match_type: "exact" | "aspect_ratio" | "default" | string;
+  layout: RememberedScreenLayoutRecord | null;
+}
+
+export interface AutoRecalledScreenLayoutNotice {
+  streamWidth: number;
+  streamHeight: number;
+  matchedWidth: number;
+  matchedHeight: number;
+  matchType: string;
+  sourceLabel: string | null;
+}

@@ -8,6 +8,7 @@ import {
   RotateCcw,
   Save,
   ShieldAlert,
+  Sparkles,
   Square,
   Trash2,
 } from "lucide-react";
@@ -36,6 +37,8 @@ export const LiveScreenMonitorPage: React.FC = () => {
     setDraftRegionBox,
     saveDraftCalibrationToProfile,
     setLiveVideoDimensions,
+    autoRecalledLayoutNotice,
+    templateBankSummary,
     croppedPreviewDataUrl,
     latestRecognition,
     recentDetectedSpins,
@@ -71,12 +74,18 @@ export const LiveScreenMonitorPage: React.FC = () => {
     ? classifyRouletteNumber(latestRecognition.detected_number)
     : null;
 
+  const totalVariantSlots = activeProfile?.roulette_variant === "american" ? 38 : 37;
+  const learnedTemplateCount = templateBankSummary?.total_templates ?? 0;
+  const coveredNumbersCount = templateBankSummary?.covered_count ?? 0;
+
   const handleSaveCalibration = async () => {
     setIsBusyAction(true);
     setStatusMessage(null);
     try {
       await saveDraftCalibrationToProfile();
-      setStatusMessage("Calibration coordinates saved to active game profile.");
+      setStatusMessage(
+        "Calibration coordinates saved and screen layout remembered for future share-screen sessions."
+      );
     } catch (error) {
       setStatusMessage(
         error instanceof Error ? error.message : "Failed to save calibration."
@@ -172,6 +181,7 @@ export const LiveScreenMonitorPage: React.FC = () => {
             >
               <option value={0.5}>0.5 FPS</option>
               <option value={1}>1.0 FPS</option>
+              <option value={1.5}>1.5 FPS</option>
               <option value={2}>2.0 FPS</option>
               <option value={2.5}>2.5 FPS</option>
               <option value={3}>3.0 FPS</option>
@@ -232,15 +242,49 @@ export const LiveScreenMonitorPage: React.FC = () => {
         </div>
       )}
 
+      {/* Continuous Template Bank Status Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#16A34A]/30 bg-[#131820] px-4 py-2.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 rounded border border-[#16A34A]/50 bg-[#16A34A]/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#16A34A]">
+            <Sparkles className="h-3 w-3" />
+            Continuous Template Bank
+          </span>
+          <span className="tabular-nums-mono text-[#E6ECF5]">
+            <strong>{learnedTemplateCount}</strong> learned{" "}
+            {learnedTemplateCount === 1 ? "template" : "templates"} across{" "}
+            <strong>
+              {coveredNumbersCount}/{totalVariantSlots}
+            </strong>{" "}
+            numbers
+          </span>
+          <span className="text-[#8B98AB]">· Auto-updates on every verified spin</span>
+        </div>
+        <span className="text-[11px] text-[#8B98AB]">
+          Every confirmed or corrected spin immediately improves recognition for future share screens.
+        </span>
+      </div>
+
       {/* 3-Column Industrial Console */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
         {/* LEFT COLUMN (5 cols): Live Video Preview + Interactive Region Calibrator + Crop Preview */}
         <div className="xl:col-span-5 space-y-4">
           <div className="rounded-lg border border-[#263040] bg-[#131820] p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[#E6ECF5]">
-                Screen Preview & Region Calibration
-              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[#E6ECF5]">
+                  Screen Preview & Region Calibration
+                </h3>
+                {autoRecalledLayoutNotice && (
+                  <span className="inline-flex items-center gap-1 rounded border border-[#16A34A]/50 bg-[#16A34A]/15 px-2 py-0.5 text-[10px] font-semibold tabular-nums-mono text-[#16A34A]">
+                    <CheckCircle2 className="h-3 w-3" />
+                    Auto-recalled layout for {autoRecalledLayoutNotice.streamWidth}×
+                    {autoRecalledLayoutNotice.streamHeight}
+                    {autoRecalledLayoutNotice.matchType === "aspect_ratio"
+                      ? ` (${autoRecalledLayoutNotice.matchedWidth}×${autoRecalledLayoutNotice.matchedHeight} ratio)`
+                      : ""}
+                  </span>
+                )}
+              </div>
               <select
                 value={selectedRegionKey}
                 onChange={(event) => setSelectedRegionKey(event.target.value as RobRunRegionKey)}

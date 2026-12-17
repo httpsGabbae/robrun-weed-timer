@@ -139,6 +139,61 @@ The platform ships with a seeded **`ROB RUN Roulette (1280x598 Reference)`** pro
 
 ---
 
+## Online Deployment Guide: Vercel + Railway (Free Trial, $0)
+
+You can host **ROULETTE INTELLIGENCE** online for free using **Railway (Free Trial)** for the FastAPI + OpenCV/ONNX backend and **Vercel (Hobby / Free)** for the React frontend, locked behind a private friends-only team passcode.
+
+> **Separate Service Note:** Your GitHub repository (`httpsGabbae/robrun-weed-timer`) also contains the root ROB RUN Weed Farm Discord bot. Always deploy ROULETTE INTELLIGENCE as a **separate Railway service** pointed at `roulette_intelligence/backend` so the two apps never interfere with each other.
+
+### Step 1: Deploy Backend on Railway (Free Trial)
+
+1. In [Railway](https://railway.com/), click **New Project -> Deploy from GitHub Repo** (or **+ Create -> GitHub Repo** inside an existing project to add a separate service) and select **`httpsGabbae/robrun-weed-timer`**.
+2. Open the new service's **Settings**:
+   - **Root Directory:** `roulette_intelligence/backend`
+   - Railway automatically detects `backend/Dockerfile` and `backend/railway.json` (runs `alembic upgrade head` on boot, binds `--workers 1`, and healthchecks `/api/health`).
+3. Attach a **Volume** (Settings -> Volumes -> **+ Add Volume**):
+   - **Mount Path:** `/data`
+   - This persists your SQLite database (`roulette_intelligence.sqlite3`), verified template crops, and backups across restarts and redeploys.
+4. Add **Environment Variables** (Variables tab):
+   ```text
+   DATA_DIR=/data
+   ROULETTE_ACCESS_PASSCODE=<your-team-passcode>
+   ROULETTE_CORS_ORIGINS=https://<your-vercel-domain>.vercel.app
+   ROULETTE_MAX_SCREENSHOT_STORAGE_MB=200
+   ```
+   *(Optional: set `ROULETTE_CORS_ORIGIN_REGEX=^https://.*\.vercel\.app$` if you also want Vercel preview URLs to connect.)*
+5. Under **Settings -> Networking**, click **Generate Domain** and copy your backend URL (for example: `https://<your-railway-domain>.up.railway.app`).
+6. Open `https://<your-railway-domain>.up.railway.app/api/health` in your browser and confirm it returns `"status": "ok"` and `"auth_enabled": true`.
+
+### Step 2: Deploy Frontend on Vercel (Free)
+
+1. In [Vercel](https://vercel.com/), click **Add New... -> Project** and import **`httpsGabbae/robrun-weed-timer`**.
+2. Configure the project settings:
+   - **Root Directory:** `roulette_intelligence/frontend`
+   - **Framework Preset:** `Vite`
+   - `frontend/vercel.json` is already included to handle SPA routing cleanly.
+3. Add **Environment Variables**:
+   ```text
+   VITE_API_BASE_URL=https://<your-railway-domain>.up.railway.app
+   VITE_DEFAULT_CAPTURE_FPS=1.5
+   ```
+   *(Do not include a trailing slash on `VITE_API_BASE_URL`. WebSocket `wss://.../ws/live` is derived automatically from `VITE_API_BASE_URL`.)*
+4. Click **Deploy**.
+5. Once Vercel gives you your live URL (`https://<your-vercel-domain>.vercel.app`), **copy it back into Railway's `ROULETTE_CORS_ORIGINS`** variable so the browser allows API requests from your Vercel site, then let Railway redeploy/apply the variable.
+6. Visit your Vercel URL over HTTPS (which satisfies the browser Secure Context requirement for `getDisplayMedia()`), enter your **Display Name** and **Team Passcode**, and start monitoring!
+
+### Step 3: Free Trial Tips & Continuous Share-Screen Learning
+
+- **Friends-Only Private Access:** Share your Vercel URL and `ROULETTE_ACCESS_PASSCODE` only with trusted friends. Each friend can enter their own Display Name at the login gate (recorded in `users`). Leave `ROULETTE_ACCESS_PASSCODE` unset when running locally to keep local mode unlocked with zero login friction.
+- **Cold Wakeups & Keep-Alive Heartbeats:** Free/trial containers may sleep after inactivity; the first visit after sleep can take a few seconds to wake up. During active sessions, the app sends a 25-second WebSocket `ping`/`pong` heartbeat so Railway's proxy does not drop live updates.
+- **0.5 GB RAM & 0.5 GB Volume Guardrails:** The Railway Dockerfile runs a single Uvicorn worker with `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1` to stay well inside 512 MB RAM. Cropped screenshots are saved compactly (max 320px edge, JPEG quality 82), and when disk usage exceeds `ROULETTE_MAX_SCREENSHOT_STORAGE_MB` (default `200` MB), the backend automatically prunes the oldest **unverified** screenshots while **always preserving `is_verified = true` learning crops**. You can monitor live disk usage in **Settings**.
+- **Low-Bandwidth Cloud Capture:** When connected to a remote backend, Live Monitor defaults to **1.5 FPS**, skips unchanged cropped frames on the client before sending any network request, and uploads compact cropped JPEGs instead of full desktop frames.
+- **Continuous Template Bank & Share-Screen Auto-Memory:**
+  - Every time you or a friend **confirm** or **correct** a spin, the backend immediately refreshes that profile's live **Continuous Template Bank** (capped at `ROULETTE_MAX_TEMPLATES_PER_NUMBER=5` templates per number for bounded RAM) and broadcasts the update to connected clients. Future matching badges fast-path through `learned_template_bank` in `<20ms`, skipping heavy OCR.
+  - Every time you click **Save Calibration** in Live Monitor, the profile remembers your normalized crop boxes for that shared screen's resolution and aspect ratio (`remember-screen-layout`). Next time anyone shares that window or a scaled window with the same aspect ratio (within 8%), Live Monitor automatically recalls the calibrated boxes!
+
+---
+
 ## Running the Automated Test Suite
 
 ```powershell
@@ -151,6 +206,7 @@ Test suites included:
 - `tests/test_spin_lifecycle_detection.py` — Stability window transitions, duplicate frame suppression, consecutive identical winning numbers (e.g., `17` -> `17`), animation noise rejection, countdown-0 non-trigger, delayed results, reset & `force_capture`.
 - `tests/test_betting_and_bankroll_finance.py` — All 13 bet categories, `0` and `"00"` settlement, multi-bet spins, zero double-counting ledger checks, manual deposits/withdrawals/adjustments, refunds, spin re-settlement, deletions.
 - `tests/test_database_and_api_integration.py` — Alembic migration + FK enforcement, session pause/resume/end & restart recovery, screenshot serving & path-traversal blocking, Learning Center verification/split rules, analytics math, CSV & dataset ZIP exports (zero host path leaks), SQLite backup/restore integrity, WebSocket `/ws/live`.
+- `tests/test_cloud_auth_and_continuous_learning.py` — Friends-only passcode auth (REST, screenshot `?token=`, WebSocket `4401` & `?token=`, local unlocked mode), Option A Continuous Template Bank learning/broadcast/fast-path/cap, share-screen layout auto-memory (`exact` + `aspect_ratio`), storage cap auto-pruning preserving verified crops, and Railway/Vercel deployment config validation.
 
 ---
 

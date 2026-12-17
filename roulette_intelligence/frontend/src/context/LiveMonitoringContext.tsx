@@ -8,6 +8,7 @@ import React, {
   useState,
 } from "react";
 import {
+  AutoRecalledScreenLayoutNotice,
   GameProfileRecord,
   LiveCaptureConfiguration,
   NormalizedRegionBox,
@@ -16,16 +17,24 @@ import {
   RobRunRegionKey,
   RouletteSessionRecord,
   RouletteSpinRecord,
+  TemplateBankSummary,
 } from "../types/rouletteDomainTypes";
-import { rouletteApiClient } from "../services/rouletteIntelligenceApiClient";
+import {
+  buildLiveWebSocketUrl,
+  DEFAULT_CAPTURE_FPS,
+  getConnectedBackendInfo,
+  IS_REMOTE_CLOUD_API,
+  notifyAuthExpired,
+  rouletteApiClient,
+} from "../services/rouletteIntelligenceApiClient";
 
 const CAPTURE_CONFIG_STORAGE_KEY = "roulette_intelligence_capture_config_v1";
 
 const DEFAULT_CAPTURE_CONFIG: LiveCaptureConfiguration = {
-  fps: 2.5,
+  fps: DEFAULT_CAPTURE_FPS,
   frameDiffThreshold: 3.5,
   stabilityFrames: 3,
-  autoSendFullFrameForRobRun: true,
+  autoSendFullFrameForRobRun: !IS_REMOTE_CLOUD_API,
 };
 
 function loadSavedCaptureConfig(): LiveCaptureConfiguration {
@@ -122,6 +131,9 @@ interface LiveMonitoringContextValue {
   saveDraftCalibrationToProfile: () => Promise<void>;
   liveVideoDimensions: { width: number; height: number };
   setLiveVideoDimensions: (width: number, height: number) => void;
+  autoRecalledLayoutNotice: AutoRecalledScreenLayoutNotice | null;
+  templateBankSummary: TemplateBankSummary | null;
+  refreshTemplateBankSummary: () => Promise<void>;
   croppedPreviewDataUrl: string | null;
   latestRecognition: RecognitionProcessFrameResponse | null;
   recentDetectedSpins: RouletteSpinRecord[];
@@ -165,6 +177,10 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     width: number;
     height: number;
   }>({ width: 0, height: 0 });
+  const [autoRecalledLayoutNotice, setAutoRecalledLayoutNotice] =
+    useState<AutoRecalledScreenLayoutNotice | null>(null);
+  const [templateBankSummary, setTemplateBankSummary] =
+    useState<TemplateBankSummary | null>(null);
   const [croppedPreviewDataUrl, setCroppedPreviewDataUrl] = useState<string | null>(null);
   const [latestRecognition, setLatestRecognition] =
     useState<RecognitionProcessFrameResponse | null>(null);
@@ -180,6 +196,9 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
   const fullFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const diffCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previousDiffPixelsRef = useRef<Uint8ClampedArray | null>(null);
+  const stabilizationFramesRemainingRef = useRef<number>(0);
+  const latestDetectorStateRef = useRef<string>("IDLE");
+  const lastAutoMatchKeyRef = useRef<string | null>(null);
   const isFrameInFlightRef = useRef<boolean>(false);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const activeProfileRef = useRef<GameProfileRecord | null>(null);
@@ -271,17 +290,102 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       });
     } catch (error) {
       setBackendReachable(false);
+      const backendInfo = getConnectedBackendInfo();
       setBackendErrorMessage(
         error instanceof Error
           ? error.message
-          : "Cannot reach backend API at http://127.0.0.1:8765"
+          : `Cannot reach backend API at ${backendInfo.hostDisplay}`
       );
+    }
+  }, []);
+
+  const refreshTemplateBankSummary = useCallback(async () => {
+    const profileId = activeProfileRef.current?.id;
+    try {
+      const summary = await rouletteApiClient.getTemplateBankSummary(profileId);
+      setTemplateBankSummary(summary);
+    } catch {
+      // Keep existing summary if endpoint is temporarily unreachable
     }
   }, []);
 
   useEffect(() => {
     refreshProfilesAndSessions();
   }, [refreshProfilesAndSessions, dataRefreshToken]);
+
+  useEffect(() => {
+    refreshTemplateBankSummary();
+  }, [activeProfile?.id, dataRefreshToken, refreshTemplateBankSummary]);
+
+  const tryAutoRecallScreenLayout = useCallback(
+    async (profileId: number, width: number, height: number) => {
+      if (profileId <= 0 || width <= 0 || height <= 0) return;
+      const streamId = mediaStreamRef.current?.id ?? "nostream";
+      const matchKey = `${profileId}:${width}x${height}:${streamId}`;
+      if (lastAutoMatchKeyRef.current === matchKey) return;
+      lastAutoMatchKeyRef.current = matchKey;
+
+      try {
+        const matchResponse = await rouletteApiClient.matchScreenLayout(profileId, width, height);
+        if (!matchResponse.matched || !matchResponse.layout) {
+          setAutoRecalledLayoutNotice(null);
+          return;
+        }
+
+        const matchedLayout = matchResponse.layout;
+        const recalledRegions: Partial<Record<RobRunRegionKey, NormalizedRegionBox>> = {
+          ...(matchedLayout.secondary_regions ?? {}),
+          winning_number: {
+            x: matchedLayout.region_x,
+            y: matchedLayout.region_y,
+            width: matchedLayout.region_width,
+            height: matchedLayout.region_height,
+          },
+        };
+        setDraftRegions(recalledRegions);
+        previousDiffPixelsRef.current = null;
+
+        setAutoRecalledLayoutNotice({
+          streamWidth: width,
+          streamHeight: height,
+          matchedWidth: matchedLayout.screen_width,
+          matchedHeight: matchedLayout.screen_height,
+          matchType: matchResponse.match_type,
+          sourceLabel: matchedLayout.source_label ?? null,
+        });
+
+        appendEventLog(
+          "success",
+          "layout_auto_recalled",
+          `Auto-recalled ${matchResponse.match_type} screen layout for ${width}×${height}px.`
+        );
+      } catch {
+        // Non-fatal: fall back to current profile coordinates
+      }
+    },
+    [appendEventLog]
+  );
+
+  useEffect(() => {
+    if (
+      mediaStream &&
+      activeProfile?.id &&
+      liveVideoDimensions.width > 0 &&
+      liveVideoDimensions.height > 0
+    ) {
+      tryAutoRecallScreenLayout(
+        activeProfile.id,
+        liveVideoDimensions.width,
+        liveVideoDimensions.height
+      );
+    }
+  }, [
+    mediaStream,
+    activeProfile?.id,
+    liveVideoDimensions.width,
+    liveVideoDimensions.height,
+    tryAutoRecallScreenLayout,
+  ]);
 
   useEffect(() => {
     if (!activeSession) {
@@ -294,17 +398,25 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       .catch(() => {});
   }, [activeSession?.id, dataRefreshToken]);
 
-  // Persistent WebSocket /ws/live connection with automatic reconnect
+  // Persistent WebSocket /ws/live connection with 25s ping heartbeat and automatic reconnect
   useEffect(() => {
     let socket: WebSocket | null = null;
     let reconnectTimer: number | null = null;
+    let heartbeatTimer: number | null = null;
     let isDisposed = false;
+
+    const clearHeartbeat = () => {
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
 
     const connectWebSocket = () => {
       if (isDisposed) return;
+      clearHeartbeat();
       setWebsocketStatus("connecting");
-      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const wsUrl = `${protocol}//${window.location.host}/ws/live`;
+      const wsUrl = buildLiveWebSocketUrl();
 
       try {
         socket = new WebSocket(wsUrl);
@@ -318,6 +430,11 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         setWebsocketStatus("connected");
         setBackendReachable(true);
         appendEventLog("info", "ws_connected", "Live telemetry WebSocket connected.");
+        heartbeatTimer = window.setInterval(() => {
+          if (socket && socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: "ping" }));
+          }
+        }, 25000);
       };
 
       socket.onmessage = (messageEvent) => {
@@ -332,7 +449,29 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
             unknown
           >;
 
-          if (eventType === "spin_recorded" || eventType === "new_spin" || eventType === "spin_updated") {
+          if (eventType === "pong") {
+            return;
+          }
+          if (eventType === "ping") {
+            if (socket && socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({ type: "pong" }));
+            }
+            return;
+          }
+
+          if (eventType === "template_bank_updated") {
+            const totalTemplates = Number(eventData.total_templates ?? 0);
+            const coveredCount = Number(
+              eventData.covered_count ??
+                (Array.isArray(eventData.covered_numbers) ? eventData.covered_numbers.length : 0)
+            );
+            appendEventLog(
+              "success",
+              "template_bank_updated",
+              `Continuous template bank updated (${totalTemplates} templates across ${coveredCount} numbers).`
+            );
+            refreshTemplateBankSummary();
+          } else if (eventType === "spin_recorded" || eventType === "new_spin" || eventType === "spin_updated") {
             const spinObj = (eventData.spin ?? eventData) as Record<string, unknown>;
             const winningNumber = String(spinObj.winning_number ?? eventData.detected_number ?? "");
             appendEventLog(
@@ -389,9 +528,14 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         setWebsocketStatus("disconnected");
       };
 
-      socket.onclose = () => {
+      socket.onclose = (closeEvent) => {
+        clearHeartbeat();
         if (isDisposed) return;
         setWebsocketStatus("disconnected");
+        if (closeEvent.code === 4401) {
+          notifyAuthExpired();
+          return;
+        }
         reconnectTimer = window.setTimeout(connectWebSocket, 3000);
       };
     };
@@ -400,6 +544,7 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
 
     return () => {
       isDisposed = true;
+      clearHeartbeat();
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
       }
@@ -407,7 +552,7 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         socket.close();
       }
     };
-  }, [appendEventLog, triggerGlobalDataRefresh]);
+  }, [appendEventLog, triggerGlobalDataRefresh, refreshTemplateBankSummary]);
 
   const stopScreenMonitoring = useCallback(
     (reason = "Stopped by user") => {
@@ -420,120 +565,143 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         mediaStreamRef.current = null;
       }
       if (hiddenVideoRef.current) {
+        hiddenVideoRef.current.onloadedmetadata = null;
         hiddenVideoRef.current.srcObject = null;
       }
       previousDiffPixelsRef.current = null;
+      stabilizationFramesRemainingRef.current = 0;
+      lastAutoMatchKeyRef.current = null;
       setMediaStream(null);
       setLiveVideoDimensionsState({ width: 0, height: 0 });
+      setAutoRecalledLayoutNotice(null);
       appendEventLog("info", "monitoring_stopped", `Screen monitoring stopped (${reason}).`);
     },
     [appendEventLog]
   );
 
-  const captureCurrentCroppedAndFullFrames = useCallback((): {
-    croppedBase64: string;
-    fullBase64: string | null;
-    videoWidth: number;
-    videoHeight: number;
-    diffScore: number;
-  } | null => {
-    const videoNode = hiddenVideoRef.current;
-    if (!videoNode || videoNode.readyState < 2 || videoNode.videoWidth === 0 || videoNode.videoHeight === 0) {
-      return null;
-    }
+  const captureCurrentCroppedAndFullFrames = useCallback(
+    (options?: { allowFullFrame?: boolean }): {
+      croppedBase64: string;
+      fullBase64: string | null;
+      videoWidth: number;
+      videoHeight: number;
+      diffScore: number;
+    } | null => {
+      const videoNode = hiddenVideoRef.current;
+      if (
+        !videoNode ||
+        videoNode.readyState < 2 ||
+        videoNode.videoWidth === 0 ||
+        videoNode.videoHeight === 0
+      ) {
+        return null;
+      }
 
-    const videoWidth = videoNode.videoWidth;
-    const videoHeight = videoNode.videoHeight;
+      const videoWidth = videoNode.videoWidth;
+      const videoHeight = videoNode.videoHeight;
 
-    const winningRegion = draftRegionsRef.current.winning_number ?? {
-      x: 0.42,
-      y: 0.05,
-      width: 0.16,
-      height: 0.14,
-    };
+      const winningRegion = draftRegionsRef.current.winning_number ?? {
+        x: 0.42,
+        y: 0.05,
+        width: 0.16,
+        height: 0.14,
+      };
 
-    const sourceX = Math.max(0, Math.floor(winningRegion.x * videoWidth));
-    const sourceY = Math.max(0, Math.floor(winningRegion.y * videoHeight));
-    const sourceW = Math.max(8, Math.min(videoWidth - sourceX, Math.floor(winningRegion.width * videoWidth)));
-    const sourceH = Math.max(8, Math.min(videoHeight - sourceY, Math.floor(winningRegion.height * videoHeight)));
+      const sourceX = Math.max(0, Math.floor(winningRegion.x * videoWidth));
+      const sourceY = Math.max(0, Math.floor(winningRegion.y * videoHeight));
+      const sourceW = Math.max(
+        8,
+        Math.min(videoWidth - sourceX, Math.floor(winningRegion.width * videoWidth))
+      );
+      const sourceH = Math.max(
+        8,
+        Math.min(videoHeight - sourceY, Math.floor(winningRegion.height * videoHeight))
+      );
 
-    if (!cropCanvasRef.current) {
-      cropCanvasRef.current = document.createElement("canvas");
-    }
-    const cropCanvas = cropCanvasRef.current;
-    cropCanvas.width = sourceW;
-    cropCanvas.height = sourceH;
-    const cropCtx = cropCanvas.getContext("2d", { willReadFrequently: true });
-    if (!cropCtx) return null;
+      if (!cropCanvasRef.current) {
+        cropCanvasRef.current = document.createElement("canvas");
+      }
+      const cropCanvas = cropCanvasRef.current;
+      cropCanvas.width = sourceW;
+      cropCanvas.height = sourceH;
+      const cropCtx = cropCanvas.getContext("2d", { willReadFrequently: true });
+      if (!cropCtx) return null;
 
-    cropCtx.drawImage(videoNode, sourceX, sourceY, sourceW, sourceH, 0, 0, sourceW, sourceH);
+      cropCtx.drawImage(videoNode, sourceX, sourceY, sourceW, sourceH, 0, 0, sourceW, sourceH);
 
-    // Client-side frame-diff calculation on a 48x48 downsampled canvas
-    if (!diffCanvasRef.current) {
-      diffCanvasRef.current = document.createElement("canvas");
-      diffCanvasRef.current.width = 48;
-      diffCanvasRef.current.height = 48;
-    }
-    const diffCanvas = diffCanvasRef.current;
-    const diffCtx = diffCanvas.getContext("2d", { willReadFrequently: true });
-    let diffScore = 100;
-    if (diffCtx) {
-      diffCtx.drawImage(cropCanvas, 0, 0, 48, 48);
-      const currentPixels = diffCtx.getImageData(0, 0, 48, 48).data;
-      const previousPixels = previousDiffPixelsRef.current;
-      if (previousPixels && previousPixels.length === currentPixels.length) {
-        let totalAbsoluteDiff = 0;
-        const totalChannels = currentPixels.length;
-        for (let index = 0; index < totalChannels; index += 4) {
-          const currGray =
-            currentPixels[index] * 0.299 +
-            currentPixels[index + 1] * 0.587 +
-            currentPixels[index + 2] * 0.114;
-          const prevGray =
-            previousPixels[index] * 0.299 +
-            previousPixels[index + 1] * 0.587 +
-            previousPixels[index + 2] * 0.114;
-          totalAbsoluteDiff += Math.abs(currGray - prevGray);
+      // Client-side frame-diff calculation on a 48x48 downsampled canvas
+      if (!diffCanvasRef.current) {
+        diffCanvasRef.current = document.createElement("canvas");
+        diffCanvasRef.current.width = 48;
+        diffCanvasRef.current.height = 48;
+      }
+      const diffCanvas = diffCanvasRef.current;
+      const diffCtx = diffCanvas.getContext("2d", { willReadFrequently: true });
+      let diffScore = 100;
+      if (diffCtx) {
+        diffCtx.drawImage(cropCanvas, 0, 0, 48, 48);
+        const currentPixels = diffCtx.getImageData(0, 0, 48, 48).data;
+        const previousPixels = previousDiffPixelsRef.current;
+        if (previousPixels && previousPixels.length === currentPixels.length) {
+          let totalAbsoluteDiff = 0;
+          const totalChannels = currentPixels.length;
+          for (let index = 0; index < totalChannels; index += 4) {
+            const currGray =
+              currentPixels[index] * 0.299 +
+              currentPixels[index + 1] * 0.587 +
+              currentPixels[index + 2] * 0.114;
+            const prevGray =
+              previousPixels[index] * 0.299 +
+              previousPixels[index + 1] * 0.587 +
+              previousPixels[index + 2] * 0.114;
+            totalAbsoluteDiff += Math.abs(currGray - prevGray);
+          }
+          diffScore = totalAbsoluteDiff / (48 * 48);
         }
-        diffScore = totalAbsoluteDiff / (48 * 48);
+        previousDiffPixelsRef.current = new Uint8ClampedArray(currentPixels);
       }
-      previousDiffPixelsRef.current = new Uint8ClampedArray(currentPixels);
-    }
 
-    const croppedDataUrl = cropCanvas.toDataURL("image/png");
-    setCroppedPreviewDataUrl(croppedDataUrl);
+      const croppedDataUrl = cropCanvas.toDataURL("image/jpeg", 0.82);
+      setCroppedPreviewDataUrl(croppedDataUrl);
 
-    let fullBase64: string | null = null;
-    const hasSecondaryRegions = Object.keys(draftRegionsRef.current).some(
-      (key) => key !== "winning_number"
-    );
-    if (captureConfigRef.current.autoSendFullFrameForRobRun && hasSecondaryRegions) {
-      if (!fullFrameCanvasRef.current) {
-        fullFrameCanvasRef.current = document.createElement("canvas");
+      let fullBase64: string | null = null;
+      const shouldCaptureFullFrame =
+        Boolean(options?.allowFullFrame) &&
+        captureConfigRef.current.autoSendFullFrameForRobRun &&
+        !IS_REMOTE_CLOUD_API;
+      const hasSecondaryRegions = Object.keys(draftRegionsRef.current).some(
+        (key) => key !== "winning_number"
+      );
+      if (shouldCaptureFullFrame && hasSecondaryRegions) {
+        if (!fullFrameCanvasRef.current) {
+          fullFrameCanvasRef.current = document.createElement("canvas");
+        }
+        const fullCanvas = fullFrameCanvasRef.current;
+        const maxFullWidth = 1280;
+        const scale = videoWidth > maxFullWidth ? maxFullWidth / videoWidth : 1;
+        fullCanvas.width = Math.round(videoWidth * scale);
+        fullCanvas.height = Math.round(videoHeight * scale);
+        const fullCtx = fullCanvas.getContext("2d");
+        if (fullCtx) {
+          fullCtx.drawImage(videoNode, 0, 0, fullCanvas.width, fullCanvas.height);
+          fullBase64 = fullCanvas.toDataURL("image/jpeg", 0.82);
+        }
       }
-      const fullCanvas = fullFrameCanvasRef.current;
-      const maxFullWidth = 1280;
-      const scale = videoWidth > maxFullWidth ? maxFullWidth / videoWidth : 1;
-      fullCanvas.width = Math.round(videoWidth * scale);
-      fullCanvas.height = Math.round(videoHeight * scale);
-      const fullCtx = fullCanvas.getContext("2d");
-      if (fullCtx) {
-        fullCtx.drawImage(videoNode, 0, 0, fullCanvas.width, fullCanvas.height);
-        fullBase64 = fullCanvas.toDataURL("image/jpeg", 0.82);
-      }
-    }
 
-    return {
-      croppedBase64: croppedDataUrl,
-      fullBase64,
-      videoWidth,
-      videoHeight,
-      diffScore,
-    };
-  }, []);
+      return {
+        croppedBase64: croppedDataUrl,
+        fullBase64,
+        videoWidth,
+        videoHeight,
+        diffScore,
+      };
+    },
+    []
+  );
 
   const handleRecognitionResponse = useCallback(
     (response: RecognitionProcessFrameResponse) => {
+      latestDetectorStateRef.current = String(response.detector_state ?? "IDLE");
       setLatestRecognition(response);
 
       if (response.requires_confirmation && response.detected_number) {
@@ -586,12 +754,11 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     [appendEventLog, triggerGlobalDataRefresh]
   );
 
-  // Periodic screen frame extraction loop when monitoring is active
+  // Periodic screen frame extraction loop when monitoring is active (strict crop-only low-bandwidth gating)
   useEffect(() => {
     if (!mediaStream) return;
 
     const intervalMs = Math.max(200, Math.round(1000 / captureConfig.fps));
-    let skippedSinceLastSend = 0;
 
     const timerId = window.setInterval(async () => {
       if (isFrameInFlightRef.current) return;
@@ -599,26 +766,34 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       const session = activeSessionRef.current;
       if (!profile || !session) return;
 
-      const captured = captureCurrentCroppedAndFullFrames();
+      const captured = captureCurrentCroppedAndFullFrames({ allowFullFrame: false });
       if (!captured) return;
 
-      // Skip identical frames client-side (send periodic heartbeat every ~12 skips so state machine can stabilize)
-      if (
-        captured.diffScore < captureConfigRef.current.frameDiffThreshold &&
-        skippedSinceLastSend < 12
-      ) {
-        skippedSinceLastSend += 1;
-        setSkippedUnchangedFrameCount((count) => count + 1);
-        return;
+      const frameChanged = captured.diffScore >= captureConfigRef.current.frameDiffThreshold;
+      if (frameChanged) {
+        stabilizationFramesRemainingRef.current = Math.max(
+          2,
+          captureConfigRef.current.stabilityFrames
+        );
+      } else {
+        const detectorState = latestDetectorStateRef.current;
+        const needsStabilizationFollowup =
+          stabilizationFramesRemainingRef.current > 0 &&
+          detectorState !== "RESULT_RECORDED" &&
+          detectorState !== "IDLE";
+        if (!needsStabilizationFollowup) {
+          setSkippedUnchangedFrameCount((count) => count + 1);
+          return;
+        }
+        stabilizationFramesRemainingRef.current -= 1;
       }
 
-      skippedSinceLastSend = 0;
       isFrameInFlightRef.current = true;
       try {
         setSentFrameCount((count) => count + 1);
         const response = await rouletteApiClient.processRecognitionFrame({
           cropped_frame_base64: captured.croppedBase64,
-          full_frame_base64: captured.fullBase64,
+          full_frame_base64: null,
           profile_id: profile.id,
           session_id: session.id,
           force_capture: false,
@@ -690,14 +865,41 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         hiddenVideo.autoplay = true;
         hiddenVideoRef.current = hiddenVideo;
       }
+      hiddenVideoRef.current.onloadedmetadata = () => {
+        const node = hiddenVideoRef.current;
+        if (!node || node.videoWidth <= 0 || node.videoHeight <= 0) return;
+        setLiveVideoDimensionsState({ width: node.videoWidth, height: node.videoHeight });
+        if (activeProfileRef.current?.id) {
+          tryAutoRecallScreenLayout(
+            activeProfileRef.current.id,
+            node.videoWidth,
+            node.videoHeight
+          );
+        }
+      };
       hiddenVideoRef.current.srcObject = stream;
       await hiddenVideoRef.current.play().catch(() => {});
 
       mediaStreamRef.current = stream;
       previousDiffPixelsRef.current = null;
+      stabilizationFramesRemainingRef.current = 0;
+      lastAutoMatchKeyRef.current = null;
+      setAutoRecalledLayoutNotice(null);
       setMediaStream(stream);
       setSkippedUnchangedFrameCount(0);
       setSentFrameCount(0);
+
+      if (
+        hiddenVideoRef.current.videoWidth > 0 &&
+        hiddenVideoRef.current.videoHeight > 0
+      ) {
+        const initialWidth = hiddenVideoRef.current.videoWidth;
+        const initialHeight = hiddenVideoRef.current.videoHeight;
+        setLiveVideoDimensionsState({ width: initialWidth, height: initialHeight });
+        if (activeProfileRef.current?.id) {
+          tryAutoRecallScreenLayout(activeProfileRef.current.id, initialWidth, initialHeight);
+        }
+      }
       appendEventLog(
         "success",
         "monitoring_started",
@@ -718,7 +920,7 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       setScreenShareError(friendlyMessage);
       appendEventLog("warning", "monitoring_denied", friendlyMessage);
     }
-  }, [appendEventLog, stopScreenMonitoring]);
+  }, [appendEventLog, stopScreenMonitoring, tryAutoRecallScreenLayout]);
 
   const testRecognitionOnCurrentCrop = useCallback(async () => {
     const profile = activeProfileRef.current;
@@ -726,7 +928,7 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       appendEventLog("warning", "test_crop", "Select a game profile before testing recognition.");
       return null;
     }
-    const captured = captureCurrentCroppedAndFullFrames();
+    const captured = captureCurrentCroppedAndFullFrames({ allowFullFrame: true });
     if (!captured) {
       appendEventLog("warning", "test_crop", "Start screen monitoring first to capture a live frame.");
       return null;
@@ -765,7 +967,7 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       appendEventLog("warning", "force_capture", "Active profile and session required.");
       return null;
     }
-    const captured = captureCurrentCroppedAndFullFrames();
+    const captured = captureCurrentCroppedAndFullFrames({ allowFullFrame: true });
     if (!captured) {
       appendEventLog("warning", "force_capture", "Start screen monitoring first to capture a live frame.");
       return null;
@@ -921,11 +1123,14 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       }
     });
 
+    const effectiveWidth =
+      liveVideoDimensions.width > 0 ? liveVideoDimensions.width : profile.screen_width;
+    const effectiveHeight =
+      liveVideoDimensions.height > 0 ? liveVideoDimensions.height : profile.screen_height;
+
     const updated = await rouletteApiClient.updateProfile(profile.id, {
-      screen_width:
-        liveVideoDimensions.width > 0 ? liveVideoDimensions.width : profile.screen_width,
-      screen_height:
-        liveVideoDimensions.height > 0 ? liveVideoDimensions.height : profile.screen_height,
+      screen_width: effectiveWidth,
+      screen_height: effectiveHeight,
       region_x: winningRegion.x,
       region_y: winningRegion.y,
       region_width: winningRegion.width,
@@ -941,13 +1146,29 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       },
     });
 
+    const sourceLabel = mediaStreamRef.current?.getVideoTracks()[0]?.label || undefined;
+    if (effectiveWidth > 0 && effectiveHeight > 0) {
+      await rouletteApiClient
+        .rememberScreenLayout(profile.id, {
+          screen_width: effectiveWidth,
+          screen_height: effectiveHeight,
+          region_x: winningRegion.x,
+          region_y: winningRegion.y,
+          region_width: winningRegion.width,
+          region_height: winningRegion.height,
+          secondary_regions: secondaryRegions,
+          source_label: sourceLabel,
+        })
+        .catch(() => {});
+    }
+
     setProfiles((previous) =>
       previous.map((item) => (item.id === updated.id ? updated : item))
     );
     appendEventLog(
       "success",
       "calibration_saved",
-      `Saved calibrated regions for profile "${updated.name}".`
+      `Saved & remembered calibrated layout (${effectiveWidth}×${effectiveHeight}) for "${updated.name}".`
     );
   }, [liveVideoDimensions, appendEventLog]);
 
@@ -1008,6 +1229,9 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     saveDraftCalibrationToProfile,
     liveVideoDimensions,
     setLiveVideoDimensions,
+    autoRecalledLayoutNotice,
+    templateBankSummary,
+    refreshTemplateBankSummary,
     croppedPreviewDataUrl,
     latestRecognition,
     recentDetectedSpins,

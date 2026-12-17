@@ -1,7 +1,9 @@
+import asyncio
 import base64
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -10,7 +12,7 @@ import cv2
 import numpy as np
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -26,13 +28,17 @@ from calculate_roulette_statistics_and_streaks import (
     resolve_variant_for_query,
 )
 from configure_app_paths_and_settings import (
-    ALLOWED_CORS_ORIGINS,
     DEFAULT_ROBRUN_RECOGNITION_SETTINGS,
     LEARNING_TARGET_VERIFIED_SPINS,
     MAX_UPLOAD_IMAGE_BYTES,
+    calculate_screenshots_storage_used_mb,
     ensure_storage_directories,
+    get_cors_allowed_origins,
+    get_cors_origin_regex,
     get_database_url,
+    get_max_screenshot_storage_mb,
     get_screenshots_directory,
+    is_passcode_auth_enabled,
 )
 from define_api_request_and_response_schemas import (
     BankrollSettingsUpdateRequest,
@@ -45,9 +51,11 @@ from define_api_request_and_response_schemas import (
     GameProfileResponse,
     GameProfileUpdateRequest,
     LearningSampleConfirmRequest,
+    PrivatePasscodeLoginRequest,
     RecognitionConfirmRequest,
     RecognitionCorrectRequest,
     RecognitionResetRequest,
+    RememberScreenLayoutRequest,
     SessionCreateRequest,
     SessionResponse,
     SessionUpdateRequest,
@@ -68,6 +76,7 @@ from define_sqlite_database_models_and_connection import (
     RecognitionLog,
     SessionRecord,
     SpinRecord,
+    User,
     get_database_session,
     seed_default_user_and_robrun_profile,
 )
@@ -94,6 +103,15 @@ from manage_betting_and_bankroll_ledger import (
     update_bankroll_settings,
     update_bet_and_reconcile_ledger,
 )
+from manage_private_passcode_auth import (
+    check_request_auth_payload,
+    create_signed_auth_token,
+    extract_token_from_headers_or_query,
+    is_public_api_path,
+    sanitize_display_name,
+    verify_signed_auth_token,
+    verify_team_passcode,
+)
 from vision.evaluate_recognition_accuracy_and_templates import (
     assign_dataset_split,
     evaluate_learning_dataset,
@@ -104,6 +122,7 @@ from vision.preprocess_roulette_images_for_ocr import (
 )
 from vision.recognize_roulette_table_regions import (
     analyze_robrun_table_frame,
+    get_default_recognition_adapter,
     recognize_result,
 )
 from vision.track_spin_lifecycle_state_machine import SpinLifecycleRegistry
@@ -116,6 +135,65 @@ def utc_now() -> datetime:
 spin_lifecycle_registry = SpinLifecycleRegistry()
 previous_full_frames_by_scope: dict[str, np.ndarray] = {}
 
+MAX_STORED_CROP_EDGE_PX = 320
+TINY_LOSSLESS_PNG_MAX_EDGE_PX = 220
+TINY_LOSSLESS_PNG_MAX_BYTES = 20 * 1024
+WEBSOCKET_HEARTBEAT_INTERVAL_SECONDS = 25.0
+
+
+def _refresh_profile_template_bank(
+    database_session: Session,
+    profile_id: int | None,
+) -> dict[str, Any]:
+    resolved_profile_id = profile_id
+    if resolved_profile_id is None:
+        first_profile = database_session.execute(
+            select(GameProfile).order_by(GameProfile.id.asc()).limit(1)
+        ).scalar_one_or_none()
+        resolved_profile_id = first_profile.id if first_profile is not None else None
+
+    template_adapter = get_default_recognition_adapter().template_adapter
+    if resolved_profile_id is None:
+        return template_adapter.get_template_bank_summary(None)
+
+    verified_samples = list(
+        database_session.execute(
+            select(LearningSample)
+            .where(
+                LearningSample.game_profile_id == resolved_profile_id,
+                LearningSample.is_verified.is_(True),
+                LearningSample.confirmed_number.is_not(None),
+            )
+            .order_by(LearningSample.verified_at.desc(), LearningSample.id.desc())
+        ).scalars().all()
+    )
+    return template_adapter.refresh_profile_templates_from_disk(
+        resolved_profile_id,
+        verified_samples,
+        screenshots_directory=get_screenshots_directory(),
+    )
+
+
+def _hydrate_all_profile_template_banks(database_session: Session) -> None:
+    template_adapter = get_default_recognition_adapter().template_adapter
+    template_adapter.clear_all_profile_templates()
+    profile_ids = list(
+        database_session.execute(
+            select(GameProfile.id).order_by(GameProfile.id.asc())
+        ).scalars().all()
+    )
+    for profile_id in profile_ids:
+        _refresh_profile_template_bank(database_session, profile_id)
+
+
+async def _refresh_and_broadcast_template_bank(
+    database_session: Session,
+    profile_id: int | None,
+) -> dict[str, Any]:
+    summary = _refresh_profile_template_bank(database_session, profile_id)
+    await live_event_hub.broadcast_event("template_bank_updated", summary)
+    return summary
+
 
 @asynccontextmanager
 async def application_lifespan(_app: FastAPI):
@@ -124,6 +202,7 @@ async def application_lifespan(_app: FastAPI):
     session = database_connection.SessionFactory()
     try:
         seed_default_user_and_robrun_profile(session)
+        _hydrate_all_profile_template_banks(session)
     finally:
         session.close()
     try:
@@ -134,14 +213,42 @@ async def application_lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="ROULETTE INTELLIGENCE API",
-    description="Local-first Live Roulette Recognition, Analytics, Betting, and Dataset Learning API",
-    version="1.0.0",
+    description="Cloud & Local Live Roulette Recognition, Analytics, Betting, and Continuous Template Learning API",
+    version="1.1.0",
     lifespan=application_lifespan,
 )
 
+
+@app.middleware("http")
+async def enforce_private_passcode_auth(request: Request, call_next):
+    if request.method == "OPTIONS":
+        return await call_next(request)
+    if not request.url.path.startswith("/api"):
+        return await call_next(request)
+    if is_public_api_path(request.url.path):
+        return await call_next(request)
+    if not is_passcode_auth_enabled():
+        request.state.auth_user = "local_operator"
+        return await call_next(request)
+
+    is_authorized, auth_payload = check_request_auth_payload(
+        request.headers.get("authorization"),
+        request.query_params.get("token"),
+    )
+    if not is_authorized or auth_payload is None:
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "Authentication required. Sign in with the team passcode."},
+        )
+
+    request.state.auth_user = auth_payload["username"]
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_CORS_ORIGINS,
+    allow_origins=get_cors_allowed_origins(),
+    allow_origin_regex=get_cors_origin_regex(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -161,15 +268,104 @@ def _build_screenshot_url(screenshot_path: str | None) -> str | None:
     return f"/api/screenshots/{filename_only}"
 
 
-def _save_cropped_screenshot_png(image_bgr: np.ndarray) -> str:
+def prune_unverified_screenshots_if_over_cap(
+    database_session: Session,
+    *,
+    protected_filenames: set[str] | None = None,
+) -> dict[str, Any]:
+    screenshots_directory = get_screenshots_directory()
+    if not screenshots_directory.exists():
+        return {"pruned_count": 0, "freed_bytes": 0, "remaining_bytes": 0}
+
+    max_storage_mb = get_max_screenshot_storage_mb()
+    max_allowed_bytes = int(max_storage_mb * 1024 * 1024)
+
+    screenshot_entries: list[tuple[Path, int, float]] = []
+    total_bytes = 0
+    for file_path in screenshots_directory.iterdir():
+        if not file_path.is_file():
+            continue
+        try:
+            stat_result = file_path.stat()
+        except OSError:
+            continue
+        screenshot_entries.append((file_path, stat_result.st_size, stat_result.st_mtime))
+        total_bytes += stat_result.st_size
+
+    if total_bytes <= max_allowed_bytes:
+        return {
+            "pruned_count": 0,
+            "freed_bytes": 0,
+            "remaining_bytes": total_bytes,
+        }
+
+    verified_paths = database_session.execute(
+        select(LearningSample.screenshot_path).where(LearningSample.is_verified.is_(True))
+    ).scalars().all()
+    protected_set: set[str] = {
+        Path(raw_path).name for raw_path in verified_paths if raw_path
+    }
+    if protected_filenames:
+        protected_set.update(protected_filenames)
+
+    screenshot_entries.sort(key=lambda item: (item[2], item[0].name))
+    pruned_count = 0
+    freed_bytes = 0
+    for file_path, file_size, _mtime in screenshot_entries:
+        if total_bytes <= max_allowed_bytes:
+            break
+        if file_path.name in protected_set:
+            continue
+        try:
+            file_path.unlink(missing_ok=True)
+            total_bytes -= file_size
+            freed_bytes += file_size
+            pruned_count += 1
+        except OSError:
+            continue
+
+    return {
+        "pruned_count": pruned_count,
+        "freed_bytes": freed_bytes,
+        "remaining_bytes": max(0, total_bytes),
+    }
+
+
+def _save_cropped_screenshot_compact(image_bgr: np.ndarray) -> str:
     ensure_storage_directories()
     screenshots_directory = get_screenshots_directory()
-    safe_filename = f"spin_{uuid4().hex}.png"
-    target_path = screenshots_directory / safe_filename
-    encoded_ok, encoded_bytes = cv2.imencode(".png", image_bgr)
-    if not encoded_ok:
-        raise HTTPException(status_code=500, detail="Failed to encode screenshot PNG.")
-    target_path.write_bytes(encoded_bytes.tobytes())
+
+    image_to_save = image_bgr
+    height, width = image_bgr.shape[:2]
+    max_edge = max(height, width)
+    if max_edge > MAX_STORED_CROP_EDGE_PX:
+        scale_factor = MAX_STORED_CROP_EDGE_PX / float(max_edge)
+        resized_width = max(1, int(round(width * scale_factor)))
+        resized_height = max(1, int(round(height * scale_factor)))
+        image_to_save = cv2.resize(
+            image_bgr,
+            (resized_width, resized_height),
+            interpolation=cv2.INTER_AREA,
+        )
+
+    resized_height, resized_width = image_to_save.shape[:2]
+    if max(resized_height, resized_width) <= TINY_LOSSLESS_PNG_MAX_EDGE_PX:
+        png_ok, png_encoded = cv2.imencode(".png", image_to_save)
+        if png_ok and len(png_encoded) <= TINY_LOSSLESS_PNG_MAX_BYTES:
+            safe_filename = f"spin_{uuid4().hex}.png"
+            (screenshots_directory / safe_filename).write_bytes(png_encoded.tobytes())
+            return safe_filename
+
+    jpeg_ok, jpeg_encoded = cv2.imencode(
+        ".jpg",
+        image_to_save,
+        [int(cv2.IMWRITE_JPEG_QUALITY), 82],
+    )
+    if not jpeg_ok:
+        raise HTTPException(status_code=500, detail="Failed to encode compact screenshot image.")
+
+    safe_filename = f"spin_{uuid4().hex}.jpg"
+    (screenshots_directory / safe_filename).write_bytes(jpeg_encoded.tobytes())
     return safe_filename
 
 
@@ -546,9 +742,85 @@ def get_health_status(database_session: Session = Depends(get_database_session))
     active_session = _resolve_active_session(database_session)
     return {
         "status": "ok",
+        "database": "connected",
         "database_scheme": get_database_url().split(":", 1)[0],
+        "auth_enabled": is_passcode_auth_enabled(),
+        "storage_used_mb": calculate_screenshots_storage_used_mb(),
+        "storage_cap_mb": get_max_screenshot_storage_mb(),
         "websocket_connections": live_event_hub.connection_count,
         "active_session_id": active_session.id if active_session else None,
+    }
+
+
+@app.get("/api/auth/status")
+def get_authentication_status(request: Request) -> dict[str, Any]:
+    auth_enabled = is_passcode_auth_enabled()
+    if not auth_enabled:
+        return {
+            "auth_enabled": False,
+            "authenticated": True,
+            "username": "local_operator",
+            "expires_at": None,
+        }
+
+    extracted_token = extract_token_from_headers_or_query(
+        request.headers.get("authorization"),
+        request.query_params.get("token"),
+    )
+    verified_payload = verify_signed_auth_token(extracted_token)
+    if verified_payload is None:
+        return {
+            "auth_enabled": True,
+            "authenticated": False,
+            "username": None,
+            "expires_at": None,
+        }
+
+    return {
+        "auth_enabled": True,
+        "authenticated": True,
+        "username": verified_payload["username"],
+        "expires_at": verified_payload["expires_at"],
+    }
+
+
+@app.post("/api/auth/login")
+def login_with_private_passcode(
+    request_body: PrivatePasscodeLoginRequest,
+    database_session: Session = Depends(get_database_session),
+) -> dict[str, Any]:
+    auth_enabled = is_passcode_auth_enabled()
+    if auth_enabled and not verify_team_passcode(request_body.passcode):
+        raise HTTPException(status_code=401, detail="Invalid team passcode.")
+
+    default_username = "team_member" if auth_enabled else "local_operator"
+    username = sanitize_display_name(request_body.display_name, default_name=default_username)
+
+    existing_user = database_session.execute(
+        select(User).where(User.username == username)
+    ).scalar_one_or_none()
+    if existing_user is None:
+        new_user = User(username=username)
+        database_session.add(new_user)
+        try:
+            database_session.commit()
+        except IntegrityError:
+            database_session.rollback()
+
+    signed_token, _issued_at, expires_at = create_signed_auth_token(username)
+    return {
+        "token": signed_token,
+        "username": username,
+        "auth_enabled": auth_enabled,
+        "expires_at": expires_at,
+    }
+
+
+@app.post("/api/auth/logout")
+def logout_private_session() -> dict[str, Any]:
+    return {
+        "status": "logged_out",
+        "auth_enabled": is_passcode_auth_enabled(),
     }
 
 
@@ -661,7 +933,7 @@ async def process_recognition_frame(
     )
 
     if should_persist and lifecycle_decision["detected_number"] is not None:
-        saved_filename = _save_cropped_screenshot_png(region_image_for_storage)
+        saved_filename = _save_cropped_screenshot_compact(region_image_for_storage)
         screenshot_url = _build_screenshot_url(saved_filename)
 
         compact_table_metadata = None
@@ -749,6 +1021,11 @@ async def process_recognition_frame(
             )
         else:
             database_session.commit()
+
+        prune_unverified_screenshots_if_over_cap(
+            database_session,
+            protected_filenames={saved_filename},
+        )
 
     response_payload = {
         "recognition": recognition_result,
@@ -868,6 +1145,10 @@ async def confirm_recognition_result(
         else None
     )
     progress = _build_learning_progress_payload(database_session)
+    template_bank_summary = await _refresh_and_broadcast_template_bank(
+        database_session,
+        profile_id=profile.id if profile else None,
+    )
 
     if serialized_spin is not None:
         await live_event_hub.broadcast_event("spin_updated", {"spin": serialized_spin})
@@ -879,6 +1160,7 @@ async def confirm_recognition_result(
         "spin": serialized_spin,
         "learning_sample": _serialize_learning_sample(sample_record) if sample_record else None,
         "learning_progress": progress,
+        "template_bank": template_bank_summary,
     }
 
 
@@ -975,6 +1257,10 @@ async def correct_recognition_result(
         else None
     )
     progress = _build_learning_progress_payload(database_session)
+    template_bank_summary = await _refresh_and_broadcast_template_bank(
+        database_session,
+        profile_id=profile.id if profile else None,
+    )
 
     if serialized_spin is not None:
         await live_event_hub.broadcast_event("spin_updated", {"spin": serialized_spin})
@@ -987,6 +1273,7 @@ async def correct_recognition_result(
         "spin": serialized_spin,
         "learning_sample": _serialize_learning_sample(sample_record) if sample_record else None,
         "learning_progress": progress,
+        "template_bank": template_bank_summary,
     }
 
 
@@ -1230,6 +1517,165 @@ def delete_game_profile(
     database_session.delete(profile)
     database_session.commit()
     return {"status": "deleted", "profile_id": profile_id}
+
+
+@app.post("/api/profiles/{profile_id}/remember-screen-layout")
+def remember_profile_screen_layout(
+    profile_id: int,
+    request_body: RememberScreenLayoutRequest,
+    database_session: Session = Depends(get_database_session),
+) -> dict[str, Any]:
+    profile = database_session.get(GameProfile, profile_id)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Game profile not found.")
+
+    layout_key = f"{request_body.screen_width}x{request_body.screen_height}"
+    aspect_ratio = round(request_body.screen_width / float(request_body.screen_height), 4)
+    cleaned_source_label = (
+        request_body.source_label.strip()
+        if isinstance(request_body.source_label, str) and request_body.source_label.strip()
+        else None
+    )
+    layout_entry = {
+        "layout_key": layout_key,
+        "screen_width": request_body.screen_width,
+        "screen_height": request_body.screen_height,
+        "aspect_ratio": aspect_ratio,
+        "region_x": request_body.region_x,
+        "region_y": request_body.region_y,
+        "region_width": request_body.region_width,
+        "region_height": request_body.region_height,
+        "secondary_regions": request_body.secondary_regions or {},
+        "source_label": cleaned_source_label,
+        "updated_at": utc_now().isoformat(),
+    }
+
+    merged_settings = deepcopy(profile.recognition_settings or DEFAULT_ROBRUN_RECOGNITION_SETTINGS)
+    learned_layouts = dict(merged_settings.get("learned_screen_layouts") or {})
+    learned_layouts[layout_key] = layout_entry
+    merged_settings["learned_screen_layouts"] = learned_layouts
+
+    regions = dict(merged_settings.get("regions") or {})
+    regions["winning_number"] = {
+        "x": request_body.region_x,
+        "y": request_body.region_y,
+        "width": request_body.region_width,
+        "height": request_body.region_height,
+    }
+    if isinstance(request_body.secondary_regions, dict):
+        for region_name, region_box in request_body.secondary_regions.items():
+            if region_name != "winning_number" and isinstance(region_box, dict):
+                regions[region_name] = region_box
+    merged_settings["regions"] = regions
+
+    profile.screen_width = request_body.screen_width
+    profile.screen_height = request_body.screen_height
+    profile.region_x = request_body.region_x
+    profile.region_y = request_body.region_y
+    profile.region_width = request_body.region_width
+    profile.region_height = request_body.region_height
+    profile.calibration_status = "calibrated"
+    profile.recognition_settings = merged_settings
+    profile.updated_at = utc_now()
+
+    database_session.commit()
+    database_session.refresh(profile)
+
+    return {
+        "status": "remembered",
+        "profile_id": profile.id,
+        "layout_key": layout_key,
+        "layout": layout_entry,
+        "remembered_count": len(learned_layouts),
+        "profile": GameProfileResponse.model_validate(profile).model_dump(mode="json"),
+    }
+
+
+@app.get("/api/profiles/{profile_id}/match-screen-layout")
+def match_profile_screen_layout(
+    profile_id: int,
+    width: int = Query(ge=100, le=10000),
+    height: int = Query(ge=100, le=10000),
+    database_session: Session = Depends(get_database_session),
+) -> dict[str, Any]:
+    profile = database_session.get(GameProfile, profile_id)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Game profile not found.")
+
+    settings = profile.recognition_settings or {}
+    learned_layouts = settings.get("learned_screen_layouts")
+    requested_key = f"{width}x{height}"
+    requested_ratio = width / float(height)
+    requested_area = width * height
+
+    if isinstance(learned_layouts, dict) and requested_key in learned_layouts:
+        exact_layout = learned_layouts[requested_key]
+        if isinstance(exact_layout, dict):
+            return {
+                "matched": True,
+                "match_type": "exact",
+                "profile_id": profile.id,
+                "requested_width": width,
+                "requested_height": height,
+                "layout": exact_layout,
+            }
+
+    best_ratio_match: dict[str, Any] | None = None
+    best_ratio_rank: tuple[float, int] | None = None
+    if isinstance(learned_layouts, dict):
+        for candidate_layout in learned_layouts.values():
+            if not isinstance(candidate_layout, dict):
+                continue
+            cand_w = int(candidate_layout.get("screen_width") or 0)
+            cand_h = int(candidate_layout.get("screen_height") or 0)
+            if cand_w <= 0 or cand_h <= 0:
+                continue
+            cand_ratio = cand_w / float(cand_h)
+            relative_ratio_diff = abs(cand_ratio - requested_ratio) / requested_ratio
+            if relative_ratio_diff <= 0.08:
+                area_distance = abs((cand_w * cand_h) - requested_area)
+                rank = (relative_ratio_diff, area_distance)
+                if best_ratio_rank is None or rank < best_ratio_rank:
+                    best_ratio_rank = rank
+                    best_ratio_match = candidate_layout
+
+    if best_ratio_match is not None:
+        return {
+            "matched": True,
+            "match_type": "aspect_ratio",
+            "profile_id": profile.id,
+            "requested_width": width,
+            "requested_height": height,
+            "layout": best_ratio_match,
+        }
+
+    regions_map = settings.get("regions") if isinstance(settings.get("regions"), dict) else {}
+    default_secondary_regions = {
+        region_name: region_box
+        for region_name, region_box in regions_map.items()
+        if region_name != "winning_number"
+    }
+    default_layout = {
+        "layout_key": f"{profile.screen_width}x{profile.screen_height}",
+        "screen_width": profile.screen_width,
+        "screen_height": profile.screen_height,
+        "aspect_ratio": round(profile.screen_width / float(max(1, profile.screen_height)), 4),
+        "region_x": profile.region_x,
+        "region_y": profile.region_y,
+        "region_width": profile.region_width,
+        "region_height": profile.region_height,
+        "secondary_regions": default_secondary_regions,
+        "source_label": None,
+        "updated_at": profile.updated_at.isoformat() if profile.updated_at else None,
+    }
+    return {
+        "matched": False,
+        "match_type": "default",
+        "profile_id": profile.id,
+        "requested_width": width,
+        "requested_height": height,
+        "layout": default_layout,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1527,18 +1973,25 @@ async def update_spin(
     if spin.verification_status in {"auto_verified", "user_confirmed", "user_corrected", "manual"}:
         spin.verified_at = utc_now()
 
+    verified_linked_profile_id: int | None = None
     if spin.recognition_log_id is not None and spin.verification_status in {"user_confirmed", "user_corrected"}:
         linked_sample = database_session.execute(
             select(LearningSample).where(LearningSample.recognition_log_id == spin.recognition_log_id).limit(1)
         ).scalar_one_or_none()
         if linked_sample is not None:
             _verify_learning_sample(database_session, linked_sample, spin.winning_number)
+            verified_linked_profile_id = linked_sample.game_profile_id or (
+                _profile.id if _profile is not None else None
+            )
 
     database_session.commit()
     database_session.refresh(spin)
 
     if number_changed:
         resettle_bets_linked_to_spin(database_session, spin)
+
+    if verified_linked_profile_id is not None:
+        await _refresh_and_broadcast_template_bank(database_session, verified_linked_profile_id)
 
     response = _serialize_spin(database_session, spin, variant=variant, custom_numbers=custom_numbers)
     await live_event_hub.broadcast_event("spin_updated", {"spin": response.model_dump(mode="json")})
@@ -1647,12 +2100,25 @@ async def confirm_learning_sample(
     database_session.refresh(sample)
 
     progress = _build_learning_progress_payload(database_session)
+    template_bank_summary = await _refresh_and_broadcast_template_bank(
+        database_session,
+        profile_id=sample.game_profile_id or (_profile.id if _profile is not None else None),
+    )
     await live_event_hub.broadcast_event("dataset_progress", progress)
 
     return {
         "sample": _serialize_learning_sample(sample),
         "learning_progress": progress,
+        "template_bank": template_bank_summary,
     }
+
+
+@app.get("/api/learning/templates")
+def get_live_template_bank_summary(
+    profile_id: int | None = Query(default=None),
+) -> dict[str, Any]:
+    template_adapter = get_default_recognition_adapter().template_adapter
+    return template_adapter.get_template_bank_summary(profile_id=profile_id)
 
 
 @app.get("/api/learning/accuracy")
@@ -2079,6 +2545,16 @@ def download_backup_file(filename: str) -> FileResponse:
 
 @app.websocket("/ws/live")
 async def live_updates_websocket(websocket: WebSocket) -> None:
+    if is_passcode_auth_enabled():
+        ws_token = extract_token_from_headers_or_query(
+            websocket.headers.get("authorization"),
+            websocket.query_params.get("token"),
+        )
+        if verify_signed_auth_token(ws_token) is None:
+            await websocket.accept()
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+
     await live_event_hub.connect(websocket)
     try:
         await websocket.send_json(
@@ -2093,8 +2569,30 @@ async def live_updates_websocket(websocket: WebSocket) -> None:
             }
         )
         while True:
-            incoming_text = await websocket.receive_text()
-            if incoming_text.strip().lower() == "ping":
+            try:
+                incoming_text = await asyncio.wait_for(
+                    websocket.receive_text(),
+                    timeout=WEBSOCKET_HEARTBEAT_INTERVAL_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                heartbeat_sent = await live_event_hub.send_heartbeat_ping(websocket)
+                if not heartbeat_sent:
+                    break
+                continue
+
+            is_ping_message = incoming_text.strip().lower() == "ping"
+            if not is_ping_message:
+                try:
+                    parsed_message = json.loads(incoming_text)
+                    if isinstance(parsed_message, dict) and (
+                        str(parsed_message.get("type", "")).lower() == "ping"
+                        or str(parsed_message.get("event_type", "")).lower() == "ping"
+                    ):
+                        is_ping_message = True
+                except Exception:
+                    is_ping_message = False
+
+            if is_ping_message:
                 await websocket.send_json(
                     {
                         "event_type": "pong",
@@ -2103,8 +2601,10 @@ async def live_updates_websocket(websocket: WebSocket) -> None:
                     }
                 )
     except WebSocketDisconnect:
-        live_event_hub.disconnect(websocket)
+        pass
     except Exception:
+        pass
+    finally:
         live_event_hub.disconnect(websocket)
 
 

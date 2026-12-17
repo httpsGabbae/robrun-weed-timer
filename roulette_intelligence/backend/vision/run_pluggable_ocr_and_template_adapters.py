@@ -1,11 +1,17 @@
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
 import os
+from pathlib import Path
 import re
 from typing import Any
 
 import cv2
 import numpy as np
 
+from configure_app_paths_and_settings import (
+    get_max_templates_per_number,
+    get_screenshots_directory,
+)
 from .preprocess_roulette_images_for_ocr import (
     compute_preprocessing_version,
     ensure_three_channel_bgr,
@@ -594,15 +600,337 @@ class OpenCvTemplateMatcherAdapter(NumberRecognitionAdapter):
     TEMPLATE_HEIGHT = 48
     TEMPLATE_WIDTH_SINGLE = 36
     TEMPLATE_WIDTH_DOUBLE = 64
+    LEARNED_TEMPLATE_WIDTH = 64
+    LEARNED_TEMPLATE_HEIGHT = 48
+    MAX_TEMPLATES_PER_NUMBER = 5
 
     def __init__(self, templates_directory: str | None = None) -> None:
         self._templates_directory = templates_directory
         self._single_digit_templates: dict[str, list[np.ndarray]] = {}
         self._number_templates: dict[str, list[np.ndarray]] = {}
         self._verified_template_count: int = 0
+        self._profile_learned_templates: dict[int, dict[str, list[np.ndarray]]] = {}
+        self._profile_last_refreshed_at: dict[int, str] = {}
         self._build_builtin_clean_templates()
         if templates_directory:
             self.load_verified_templates_from_directory(templates_directory)
+
+    def clear_all_profile_templates(self) -> None:
+        self._profile_learned_templates.clear()
+        self._profile_last_refreshed_at.clear()
+
+    def has_learned_templates(self, profile_id: int | None) -> bool:
+        if profile_id is None:
+            return False
+        profile_bank = self._profile_learned_templates.get(int(profile_id))
+        if not profile_bank:
+            return False
+        return any(len(templates) > 0 for templates in profile_bank.values())
+
+    def normalize_image_to_learned_grayscale_template(
+        self,
+        image_bgr: np.ndarray,
+        target_width: int | None = None,
+    ) -> np.ndarray | None:
+        try:
+            validated_image = ensure_three_channel_bgr(image_bgr)
+        except Exception:
+            return None
+
+        tight_patch = crop_tight_foreground_patch(validated_image, padding_pixels=2)
+        if tight_patch is not None:
+            source_bgr, _ = tight_patch
+        else:
+            source_bgr = validated_image
+
+        gray_patch = cv2.cvtColor(source_bgr, cv2.COLOR_BGR2GRAY)
+        patch_height, patch_width = gray_patch.shape[:2]
+        if patch_height < 4 or patch_width < 4:
+            return None
+
+        min_intensity = float(np.min(gray_patch))
+        max_intensity = float(np.max(gray_patch))
+        dynamic_range = max_intensity - min_intensity
+        if dynamic_range < 8.0:
+            return None
+
+        stretched_gray = (
+            (gray_patch.astype(np.float32) - min_intensity) * (255.0 / dynamic_range)
+        ).astype(np.uint8)
+
+        border_pixels = np.concatenate(
+            [
+                stretched_gray[0, :],
+                stretched_gray[-1, :],
+                stretched_gray[:, 0],
+                stretched_gray[:, -1],
+            ]
+        )
+        background_fill = int(round(float(np.median(border_pixels))))
+
+        resolved_width = int(target_width or self.LEARNED_TEMPLATE_WIDTH)
+        target_height = self.LEARNED_TEMPLATE_HEIGHT
+        inner_width = max(4, resolved_width - 4)
+        inner_height = max(4, target_height - 4)
+
+        fit_scale = min(
+            inner_width / float(max(1, patch_width)),
+            inner_height / float(max(1, patch_height)),
+        )
+        resized_width = max(1, min(inner_width, int(round(patch_width * fit_scale))))
+        resized_height = max(1, min(inner_height, int(round(patch_height * fit_scale))))
+        interpolation = cv2.INTER_AREA if fit_scale < 1.0 else cv2.INTER_CUBIC
+        resized_patch = cv2.resize(
+            stretched_gray,
+            (resized_width, resized_height),
+            interpolation=interpolation,
+        )
+
+        canvas = np.full((target_height, resolved_width), background_fill, dtype=np.uint8)
+        offset_x = (resolved_width - resized_width) // 2
+        offset_y = (target_height - resized_height) // 2
+        canvas[offset_y : offset_y + resized_height, offset_x : offset_x + resized_width] = (
+            resized_patch
+        )
+        return canvas
+
+    def _resolve_sample_screenshot_file(
+        self,
+        raw_screenshot_path: str,
+        base_directory: Path,
+    ) -> Path | None:
+        if not raw_screenshot_path:
+            return None
+        candidate_direct = Path(raw_screenshot_path)
+        if candidate_direct.is_file():
+            return candidate_direct
+        filename_only = candidate_direct.name
+        if not filename_only or filename_only in {".", ".."}:
+            return None
+        resolved_base = base_directory.resolve()
+        candidate_in_dir = (resolved_base / filename_only).resolve()
+        if candidate_in_dir.parent != resolved_base or not candidate_in_dir.is_file():
+            return None
+        return candidate_in_dir
+
+    def refresh_profile_templates_from_disk(
+        self,
+        profile_id: int,
+        verified_samples: list[Any],
+        *,
+        screenshots_directory: str | Path | None = None,
+        max_templates_per_number: int | None = None,
+    ) -> dict[str, Any]:
+        resolved_profile_id = int(profile_id)
+        per_number_cap = max(
+            1,
+            int(
+                max_templates_per_number
+                if max_templates_per_number is not None
+                else get_max_templates_per_number()
+            ),
+        )
+        base_directory = (
+            Path(screenshots_directory)
+            if screenshots_directory is not None
+            else get_screenshots_directory()
+        )
+
+        refreshed_bank: dict[str, list[np.ndarray]] = {}
+        for sample in verified_samples:
+            if isinstance(sample, dict):
+                is_verified = bool(sample.get("is_verified", True))
+                confirmed_number = sample.get("confirmed_number")
+                raw_screenshot_path = sample.get("screenshot_path") or sample.get("file_path")
+            else:
+                is_verified = bool(getattr(sample, "is_verified", True))
+                confirmed_number = getattr(sample, "confirmed_number", None)
+                raw_screenshot_path = getattr(sample, "screenshot_path", None)
+
+            if not is_verified or confirmed_number is None or not raw_screenshot_path:
+                continue
+
+            cleaned_label = str(confirmed_number).strip()
+            if not cleaned_label:
+                continue
+
+            existing_templates = refreshed_bank.setdefault(cleaned_label, [])
+            if len(existing_templates) >= per_number_cap:
+                continue
+
+            screenshot_file = self._resolve_sample_screenshot_file(
+                str(raw_screenshot_path),
+                base_directory,
+            )
+            if screenshot_file is None:
+                continue
+
+            try:
+                loaded_bgr = cv2.imread(str(screenshot_file), cv2.IMREAD_COLOR)
+            except Exception:
+                continue
+            if loaded_bgr is None or loaded_bgr.size == 0:
+                continue
+
+            target_width = (
+                self.TEMPLATE_WIDTH_SINGLE if len(cleaned_label) == 1 else self.TEMPLATE_WIDTH_DOUBLE
+            )
+            normalized_template = self.normalize_image_to_learned_grayscale_template(
+                loaded_bgr,
+                target_width=target_width,
+            )
+            if normalized_template is None:
+                continue
+
+            existing_templates.append(normalized_template)
+
+        cleaned_bank = {
+            label: templates for label, templates in refreshed_bank.items() if templates
+        }
+        self._profile_learned_templates[resolved_profile_id] = cleaned_bank
+        self._profile_last_refreshed_at[resolved_profile_id] = datetime.now(
+            timezone.utc
+        ).isoformat()
+        return self.get_template_bank_summary(resolved_profile_id)
+
+    def get_template_bank_summary(self, profile_id: int | None = None) -> dict[str, Any]:
+        max_per_number = get_max_templates_per_number()
+        if profile_id is not None:
+            resolved_profile_id = int(profile_id)
+            profile_bank = self._profile_learned_templates.get(resolved_profile_id, {})
+            template_counts_by_number = {
+                label: len(templates)
+                for label, templates in sorted(
+                    profile_bank.items(),
+                    key=lambda item: (len(item[0]), item[0]),
+                )
+                if templates
+            }
+            covered_numbers = list(template_counts_by_number.keys())
+            return {
+                "profile_id": resolved_profile_id,
+                "total_templates": sum(template_counts_by_number.values()),
+                "covered_numbers": covered_numbers,
+                "covered_count": len(covered_numbers),
+                "template_counts_by_number": template_counts_by_number,
+                "max_templates_per_number": max_per_number,
+                "last_refreshed_at": self._profile_last_refreshed_at.get(resolved_profile_id),
+                "auto_learn_active": True,
+            }
+
+        combined_counts: dict[str, int] = {}
+        for profile_bank in self._profile_learned_templates.values():
+            for label, templates in profile_bank.items():
+                if templates:
+                    combined_counts[label] = combined_counts.get(label, 0) + len(templates)
+
+        sorted_counts = {
+            label: count
+            for label, count in sorted(
+                combined_counts.items(),
+                key=lambda item: (len(item[0]), item[0]),
+            )
+        }
+        covered_numbers = list(sorted_counts.keys())
+        refresh_timestamps = [
+            ts for ts in self._profile_last_refreshed_at.values() if isinstance(ts, str) and ts
+        ]
+        return {
+            "profile_id": None,
+            "total_templates": sum(sorted_counts.values()),
+            "covered_numbers": covered_numbers,
+            "covered_count": len(covered_numbers),
+            "template_counts_by_number": sorted_counts,
+            "max_templates_per_number": max_per_number,
+            "last_refreshed_at": max(refresh_timestamps) if refresh_timestamps else None,
+            "auto_learn_active": True,
+        }
+
+    def match_profile_learned_templates(
+        self,
+        image_bgr: np.ndarray,
+        valid_numbers: set[str],
+        *,
+        profile_id: int,
+        preprocessing_config: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        profile_bank = self._profile_learned_templates.get(int(profile_id))
+        if not profile_bank:
+            return None
+
+        validated_image = ensure_three_channel_bgr(image_bgr)
+        tight_patch = crop_tight_foreground_patch(validated_image, padding_pixels=2)
+        if tight_patch is not None:
+            _, foreground_mask = tight_patch
+            mask_h, mask_w = foreground_mask.shape[:2]
+            aspect_ratio = float(mask_w) / float(max(1, mask_h))
+            if aspect_ratio < 0.88:
+                candidate_lengths = {1}
+            elif aspect_ratio > 1.08:
+                candidate_lengths = {2}
+            else:
+                candidate_lengths = {1, 2}
+        else:
+            candidate_lengths = {1, 2}
+
+        query_by_width: dict[int, np.ndarray | None] = {}
+        scored_labels: list[tuple[str, float]] = []
+        for label, templates in profile_bank.items():
+            if label not in valid_numbers or not templates:
+                continue
+            if len(label) not in candidate_lengths:
+                continue
+            expected_width = (
+                self.TEMPLATE_WIDTH_SINGLE if len(label) == 1 else self.TEMPLATE_WIDTH_DOUBLE
+            )
+            if expected_width not in query_by_width:
+                query_by_width[expected_width] = (
+                    self.normalize_image_to_learned_grayscale_template(
+                        validated_image,
+                        target_width=expected_width,
+                    )
+                )
+            query_template = query_by_width[expected_width]
+            if query_template is None:
+                continue
+
+            best_corr = -1.0
+            for learned_template in templates:
+                if learned_template.shape != query_template.shape:
+                    continue
+                match_matrix = cv2.matchTemplate(
+                    query_template,
+                    learned_template,
+                    cv2.TM_CCOEFF_NORMED,
+                )
+                corr_value = float(match_matrix[0, 0])
+                if corr_value > best_corr:
+                    best_corr = corr_value
+            if best_corr > -1.0:
+                score_percent = round(max(0.0, best_corr * 100.0), 2)
+                scored_labels.append((label, score_percent))
+
+        if not scored_labels:
+            return None
+
+        scored_labels.sort(key=lambda item: item[1], reverse=True)
+        best_label, best_score = scored_labels[0]
+        runner_up_score = scored_labels[1][1] if len(scored_labels) > 1 else 0.0
+        margin_score = round(max(0.0, best_score - runner_up_score), 2)
+
+        return {
+            "detected_number": best_label,
+            "confidence": round(min(99.5, best_score), 2),
+            "recognition_method": "learned_template_bank",
+            "status": "valid" if best_score >= 60.0 else "unreadable",
+            "raw_text": best_label,
+            "preprocessing_version": compute_preprocessing_version(preprocessing_config),
+            "warnings": [],
+            "template_correlation": round(best_score / 100.0, 4),
+            "runner_up_margin": round(margin_score / 100.0, 4),
+            "margin_score": margin_score,
+            "learned_label_count": len(scored_labels),
+        }
 
     def is_available(self) -> bool:
         return len(self._number_templates) > 0
@@ -837,13 +1165,61 @@ class CombinedRecognitionAdapter(NumberRecognitionAdapter):
         image_bgr: np.ndarray,
         valid_numbers: set[str],
         preprocessing_config: dict[str, Any] | None = None,
+        profile_id: int | None = None,
     ) -> dict[str, Any]:
+        learned_template_result: dict[str, Any] | None = None
+        if profile_id is not None and self.template_adapter.has_learned_templates(profile_id):
+            learned_template_result = self.template_adapter.match_profile_learned_templates(
+                image_bgr,
+                valid_numbers,
+                profile_id=profile_id,
+                preprocessing_config=preprocessing_config,
+            )
+            if learned_template_result is not None and learned_template_result.get("status") == "valid":
+                learned_score = float(learned_template_result.get("confidence", 0.0))
+                learned_margin = float(learned_template_result.get("margin_score", 0.0))
+                learned_label_count = int(learned_template_result.get("learned_label_count", 0))
+                learned_label = str(learned_template_result.get("detected_number") or "")
+                contains_similar_digit = any(
+                    char in SIMILAR_LOOKING_DIGITS for char in learned_label
+                )
+                if learned_label_count <= 1:
+                    min_direct_score = 93.0
+                elif contains_similar_digit and learned_label_count < 10:
+                    min_direct_score = 92.0
+                else:
+                    min_direct_score = 88.0
+                if learned_score >= min_direct_score and learned_margin >= 8.0:
+                    return {
+                        "detected_number": learned_template_result["detected_number"],
+                        "confidence": round(min(99.5, learned_score), 2),
+                        "recognition_method": "learned_template_bank",
+                        "status": "valid",
+                        "raw_text": learned_template_result["raw_text"],
+                        "preprocessing_version": learned_template_result["preprocessing_version"],
+                        "warnings": [],
+                    }
+
         ocr_result = self.ocr_adapter.recognize(
             image_bgr, valid_numbers, preprocessing_config=preprocessing_config
         )
         ocr_status = ocr_result.get("status")
 
         if ocr_status == "ocr_unavailable":
+            if (
+                learned_template_result is not None
+                and learned_template_result.get("status") == "valid"
+                and float(learned_template_result.get("confidence", 0.0)) >= 75.0
+            ):
+                return {
+                    "detected_number": learned_template_result["detected_number"],
+                    "confidence": round(min(96.0, float(learned_template_result["confidence"])), 2),
+                    "recognition_method": "learned_template_bank",
+                    "status": "valid",
+                    "raw_text": learned_template_result["raw_text"],
+                    "preprocessing_version": learned_template_result["preprocessing_version"],
+                    "warnings": ["RapidOCR is unavailable; resolved via learned template bank."],
+                }
             if self.template_adapter.is_available():
                 template_result = self.template_adapter.recognize(
                     image_bgr, valid_numbers, preprocessing_config=preprocessing_config
@@ -867,6 +1243,16 @@ class CombinedRecognitionAdapter(NumberRecognitionAdapter):
             if self.template_adapter.is_available()
             else None
         )
+        if (
+            learned_template_result is not None
+            and learned_template_result.get("status") == "valid"
+            and (
+                template_result is None
+                or float(learned_template_result.get("confidence", 0.0))
+                > float(template_result.get("confidence", 0.0))
+            )
+        ):
+            template_result = learned_template_result
 
         ocr_number = ocr_result.get("detected_number")
         ocr_confidence = float(ocr_result.get("confidence", 0.0))

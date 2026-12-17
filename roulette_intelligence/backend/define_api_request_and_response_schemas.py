@@ -220,3 +220,19 @@ class BankrollSettingsUpdateRequest(BaseModel):
     currency: str = Field(default="USD", min_length=1, max_length=16)
     session_budget: float | None = Field(default=None, ge=0.0)
     session_id: int | None = None
+
+
+class PrivatePasscodeLoginRequest(BaseModel):
+    passcode: str = Field(default="", max_length=256)
+    display_name: str | None = Field(default=None, max_length=120)
+
+
+class RememberScreenLayoutRequest(BaseModel):
+    screen_width: int = Field(ge=100, le=10000)
+    screen_height: int = Field(ge=100, le=10000)
+    region_x: float = Field(ge=0.0, le=1.0)
+    region_y: float = Field(ge=0.0, le=1.0)
+    region_width: float = Field(gt=0.0, le=1.0)
+    region_height: float = Field(gt=0.0, le=1.0)
+    secondary_regions: dict[str, Any] | None = None
+    source_label: str | None = Field(default=None, max_length=160)

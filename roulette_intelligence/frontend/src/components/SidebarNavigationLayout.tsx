@@ -6,20 +6,26 @@ import {
   FolderClock,
   History,
   LayoutDashboard,
+  LogOut,
   Radio,
   Settings,
   Sliders,
   Square,
+  User,
   Wallet,
   Wifi,
   WifiOff,
 } from "lucide-react";
 import { NavigationPageId } from "../types/rouletteDomainTypes";
 import { useLiveMonitoring } from "../context/LiveMonitoringContext";
+import { getConnectedBackendInfo } from "../services/rouletteIntelligenceApiClient";
 
 interface SidebarNavigationLayoutProps {
   activePage: NavigationPageId;
   onSelectPage: (pageId: NavigationPageId) => void;
+  authEnabled?: boolean;
+  authenticatedUsername?: string | null;
+  onSignOut?: () => void;
   children: React.ReactNode;
 }
 
@@ -42,6 +48,9 @@ const NAVIGATION_ITEMS: Array<{
 export const SidebarNavigationLayout: React.FC<SidebarNavigationLayoutProps> = ({
   activePage,
   onSelectPage,
+  authEnabled = false,
+  authenticatedUsername = null,
+  onSignOut,
   children,
 }) => {
   const {
@@ -58,6 +67,8 @@ export const SidebarNavigationLayout: React.FC<SidebarNavigationLayoutProps> = (
     backendErrorMessage,
     pendingConfirmations,
   } = useLiveMonitoring();
+
+  const backendInfo = getConnectedBackendInfo();
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#0A0D12] text-[#E6ECF5]">
@@ -121,15 +132,46 @@ export const SidebarNavigationLayout: React.FC<SidebarNavigationLayoutProps> = (
           })}
         </nav>
 
-        <div className="border-t border-[#263040] px-4 py-3 text-[11px] text-[#8B98AB]">
-          <div className="flex items-center justify-between">
-            <span>Local Engine</span>
-            <span className="tabular-nums-mono text-[#E6ECF5]">127.0.0.1:8765</span>
+        <div className="border-t border-[#263040] px-4 py-3 text-[11px] text-[#8B98AB] space-y-2">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span>{backendInfo.label}</span>
+              <span
+                className="truncate tabular-nums-mono text-[#E6ECF5]"
+                title={backendInfo.hostDisplay}
+              >
+                {backendInfo.hostDisplay}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>Storage</span>
+              <span className="tabular-nums-mono text-[#E6ECF5]">
+                {backendInfo.isRemoteCloud ? "SQLite Volume" : "SQLite Local"}
+              </span>
+            </div>
           </div>
-          <div className="mt-1 flex items-center justify-between">
-            <span>Storage</span>
-            <span className="tabular-nums-mono text-[#E6ECF5]">SQLite Local</span>
-          </div>
+
+          {authEnabled && (
+            <div className="flex items-center justify-between gap-2 border-t border-[#263040] pt-2">
+              <span className="inline-flex min-w-0 items-center gap-1.5 text-[#E6ECF5]">
+                <User className="h-3.5 w-3.5 shrink-0 text-[#16A34A]" />
+                <span className="truncate font-medium">
+                  {authenticatedUsername ?? "Member"}
+                </span>
+              </span>
+              {onSignOut && (
+                <button
+                  type="button"
+                  onClick={onSignOut}
+                  className="inline-flex shrink-0 items-center gap-1 rounded border border-[#263040] bg-[#1A212C] px-2 py-1 text-[10px] font-medium text-[#E6ECF5] hover:border-[#EF4444]/60 hover:text-[#EF4444]"
+                  title="Sign out of private workspace"
+                >
+                  <LogOut className="h-3 w-3" />
+                  Sign Out
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </aside>
 
@@ -224,9 +266,24 @@ export const SidebarNavigationLayout: React.FC<SidebarNavigationLayoutProps> = (
 
         {!backendReachable && (
           <div className="border-b border-[#EF4444]/40 bg-[#EF4444]/10 px-5 py-2 text-xs text-[#EF4444]">
-            Backend API unreachable ({backendErrorMessage ?? "connection refused"}). Start FastAPI
-            on <span className="tabular-nums-mono font-semibold">http://127.0.0.1:8765</span> or run{" "}
-            <span className="tabular-nums-mono font-semibold">start_roulette_intelligence.bat</span>.
+            Backend API unreachable ({backendErrorMessage ?? "connection refused"}).{" "}
+            {backendInfo.isRemoteCloud ? (
+              <>
+                Verify Railway backend at{" "}
+                <span className="tabular-nums-mono font-semibold">{backendInfo.hostDisplay}</span>{" "}
+                is awake and reachable.
+              </>
+            ) : (
+              <>
+                Start FastAPI on{" "}
+                <span className="tabular-nums-mono font-semibold">http://127.0.0.1:8765</span> or
+                run{" "}
+                <span className="tabular-nums-mono font-semibold">
+                  start_roulette_intelligence.bat
+                </span>
+                .
+              </>
+            )}
           </div>
         )}
 

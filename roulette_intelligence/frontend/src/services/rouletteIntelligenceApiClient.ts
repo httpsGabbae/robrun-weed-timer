@@ -3,6 +3,9 @@ import {
   AnalyticsFrequencyResponse,
   AnalyticsOverviewResponse,
   AnalyticsStreaksResponse,
+  AuthLoginResponse,
+  AuthStatusResponse,
+  BackendHealthStatusResponse,
   BackupFileRecord,
   BankrollOverviewResponse,
   BetCategoryType,
@@ -14,15 +17,176 @@ import {
   LearningEvaluationReport,
   LearningProgressSummary,
   LearningSampleRecord,
+  MatchScreenLayoutResponse,
+  NormalizedRegionBox,
   RecognitionProcessFrameResponse,
+  RobRunRegionKey,
   RouletteColorType,
   RouletteSessionRecord,
   RouletteSpinRecord,
   RouletteVariantType,
   SessionAnalyticsSummaryItem,
   SpinVerificationStatusType,
+  TemplateBankSummary,
 } from "../types/rouletteDomainTypes";
 import { ROULETTE_BET_CATEGORIES } from "../utils/rouletteNumberClassification";
+
+export const AUTH_TOKEN_STORAGE_KEY = "roulette_intelligence_auth_token";
+export const AUTH_USER_STORAGE_KEY = "roulette_intelligence_auth_user";
+
+const viteEnvVariables =
+  (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
+
+export const API_BASE_URL: string = (viteEnvVariables.VITE_API_BASE_URL ?? "")
+  .trim()
+  .replace(/\/+$/, "");
+
+const EXPLICIT_WS_URL: string = (viteEnvVariables.VITE_WS_URL ?? "")
+  .trim()
+  .replace(/\/+$/, "");
+
+export const IS_REMOTE_CLOUD_API: boolean =
+  Boolean(API_BASE_URL) &&
+  !/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(API_BASE_URL);
+
+const parsedConfiguredFps = Number(viteEnvVariables.VITE_DEFAULT_CAPTURE_FPS);
+export const DEFAULT_CAPTURE_FPS: number =
+  Number.isFinite(parsedConfiguredFps) && parsedConfiguredFps >= 0.5 && parsedConfiguredFps <= 5
+    ? parsedConfiguredFps
+    : IS_REMOTE_CLOUD_API
+    ? 1.5
+    : 2.5;
+
+type AuthExpiredListener = () => void;
+const authExpiredListeners = new Set<AuthExpiredListener>();
+
+export function registerAuthExpiredHandler(listener: AuthExpiredListener): () => void {
+  authExpiredListeners.add(listener);
+  return () => {
+    authExpiredListeners.delete(listener);
+  };
+}
+
+export function notifyAuthExpired(): void {
+  clearStoredAuthSession();
+  authExpiredListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch {
+      // Isolate individual listener errors
+    }
+  });
+}
+
+export function getStoredAuthToken(): string | null {
+  try {
+    const token = localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    return token && token.trim().length > 0 ? token.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getStoredAuthUsername(): string | null {
+  try {
+    const username = localStorage.getItem(AUTH_USER_STORAGE_KEY);
+    return username && username.trim().length > 0 ? username.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function storeAuthSession(token: string, username: string): void {
+  try {
+    localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+    localStorage.setItem(AUTH_USER_STORAGE_KEY, username);
+  } catch {
+    // Ignore storage write restrictions
+  }
+}
+
+export function clearStoredAuthSession(): void {
+  try {
+    localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    localStorage.removeItem(AUTH_USER_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getConnectedBackendInfo(): {
+  isRemoteCloud: boolean;
+  label: string;
+  hostDisplay: string;
+  apiBaseUrl: string;
+} {
+  if (API_BASE_URL) {
+    let hostDisplay = API_BASE_URL;
+    try {
+      hostDisplay = new URL(API_BASE_URL).host;
+    } catch {
+      hostDisplay = API_BASE_URL.replace(/^https?:\/\//, "");
+    }
+    return {
+      isRemoteCloud: IS_REMOTE_CLOUD_API,
+      label: IS_REMOTE_CLOUD_API ? "Railway Cloud" : "Local Engine",
+      hostDisplay,
+      apiBaseUrl: API_BASE_URL,
+    };
+  }
+  return {
+    isRemoteCloud: false,
+    label: "Local Engine",
+    hostDisplay: "127.0.0.1:8765",
+    apiBaseUrl: "",
+  };
+}
+
+export function resolveApiUrl(relativePath: string): string {
+  if (relativePath.startsWith("http://") || relativePath.startsWith("https://")) {
+    return relativePath;
+  }
+  const normalizedPath = relativePath.startsWith("/") ? relativePath : `/${relativePath}`;
+  return API_BASE_URL ? `${API_BASE_URL}${normalizedPath}` : normalizedPath;
+}
+
+export function buildAuthenticatedAssetUrl(relativePath: string): string {
+  const resolvedUrl = resolveApiUrl(relativePath);
+  const authToken = getStoredAuthToken();
+  if (!authToken) {
+    return resolvedUrl;
+  }
+  if (/[?&]token=/.test(resolvedUrl)) {
+    return resolvedUrl;
+  }
+  const separator = resolvedUrl.includes("?") ? "&" : "?";
+  return `${resolvedUrl}${separator}token=${encodeURIComponent(authToken)}`;
+}
+
+export function buildLiveWebSocketUrl(): string {
+  let baseSocketUrl = "";
+  if (EXPLICIT_WS_URL) {
+    baseSocketUrl = EXPLICIT_WS_URL.includes("/ws")
+      ? EXPLICIT_WS_URL
+      : `${EXPLICIT_WS_URL}/ws/live`;
+  } else if (API_BASE_URL) {
+    const convertedOrigin = API_BASE_URL.replace(/^https:\/\//i, "wss://").replace(
+      /^http:\/\//i,
+      "ws://"
+    );
+    baseSocketUrl = `${convertedOrigin}/ws/live`;
+  } else {
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    baseSocketUrl = `${protocol}//${window.location.host}/ws/live`;
+  }
+
+  const authToken = getStoredAuthToken();
+  if (!authToken) {
+    return baseSocketUrl;
+  }
+  const separator = baseSocketUrl.includes("?") ? "&" : "?";
+  return `${baseSocketUrl}${separator}token=${encodeURIComponent(authToken)}`;
+}
 
 export class ApiRequestError extends Error {
   status: number;
@@ -45,7 +209,12 @@ async function requestJson<TResponse>(
     headers.set("Content-Type", "application/json");
   }
 
-  const response = await fetch(path, {
+  const authToken = getStoredAuthToken();
+  if (authToken && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${authToken}`);
+  }
+
+  const response = await fetch(resolveApiUrl(path), {
     ...options,
     headers,
   });
@@ -69,6 +238,11 @@ async function requestJson<TResponse>(
         errorDetail = fallbackText.slice(0, 300);
       }
     }
+
+    if (response.status === 401 && !path.startsWith("/api/auth/login")) {
+      notifyAuthExpired();
+    }
+
     throw new ApiRequestError(response.status, errorDetail);
   }
 
@@ -97,11 +271,11 @@ export function buildScreenshotImageUrl(screenshotPath: string | null | undefine
     screenshotPath.startsWith("https://") ||
     screenshotPath.startsWith("/api/screenshots/")
   ) {
-    return screenshotPath;
+    return buildAuthenticatedAssetUrl(screenshotPath);
   }
   const normalizedName = screenshotPath.replace(/\\/g, "/").split("/").pop();
   if (!normalizedName) return null;
-  return `/api/screenshots/${encodeURIComponent(normalizedName)}`;
+  return buildAuthenticatedAssetUrl(`/api/screenshots/${encodeURIComponent(normalizedName)}`);
 }
 
 function normalizeSpinRecord(raw: Record<string, unknown>): RouletteSpinRecord {
@@ -311,6 +485,40 @@ function normalizeLearningEvaluation(raw: Record<string, unknown>): {
 }
 
 export const rouletteApiClient = {
+  // ---- Health & Private Access Auth ----
+  getBackendHealth(): Promise<BackendHealthStatusResponse> {
+    return requestJson<BackendHealthStatusResponse>("/api/health");
+  },
+
+  getAuthStatus(): Promise<AuthStatusResponse> {
+    return requestJson<AuthStatusResponse>("/api/auth/status");
+  },
+
+  loginWithPasscode(payload: {
+    passcode: string;
+    display_name?: string;
+  }): Promise<AuthLoginResponse> {
+    return requestJson<AuthLoginResponse>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({
+        passcode: payload.passcode,
+        display_name: payload.display_name?.trim() || undefined,
+      }),
+    });
+  },
+
+  async logoutSession(): Promise<void> {
+    try {
+      await requestJson<Record<string, unknown>>("/api/auth/logout", {
+        method: "POST",
+      });
+    } catch {
+      // Always complete client-side sign-out even if token is already expired
+    } finally {
+      clearStoredAuthSession();
+    }
+  },
+
   // ---- Profiles ----
   listProfiles(): Promise<GameProfileRecord[]> {
     return requestJson<GameProfileRecord[]>("/api/profiles");
@@ -334,6 +542,41 @@ export const rouletteApiClient = {
     return requestJson<void>(`/api/profiles/${profileId}`, {
       method: "DELETE",
     });
+  },
+
+  rememberScreenLayout(
+    profileId: number,
+    payload: {
+      screen_width: number;
+      screen_height: number;
+      region_x: number;
+      region_y: number;
+      region_width: number;
+      region_height: number;
+      secondary_regions?: Partial<
+        Record<Exclude<RobRunRegionKey, "winning_number">, NormalizedRegionBox>
+      >;
+      source_label?: string;
+    }
+  ): Promise<Record<string, unknown>> {
+    return requestJson<Record<string, unknown>>(
+      `/api/profiles/${profileId}/remember-screen-layout`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  matchScreenLayout(
+    profileId: number,
+    width: number,
+    height: number
+  ): Promise<MatchScreenLayoutResponse> {
+    const query = buildQueryString({ width, height });
+    return requestJson<MatchScreenLayoutResponse>(
+      `/api/profiles/${profileId}/match-screen-layout${query}`
+    );
   },
 
   // ---- Sessions ----
@@ -629,6 +872,29 @@ export const rouletteApiClient = {
   async getLearningEvaluation(_profileId?: number): Promise<LearningEvaluationReport> {
     const raw = await requestJson<Record<string, unknown>>("/api/learning/evaluation");
     return normalizeLearningEvaluation(raw).evaluation;
+  },
+
+  async getTemplateBankSummary(profileId?: number): Promise<TemplateBankSummary> {
+    const query = buildQueryString({ profile_id: profileId });
+    const raw = await requestJson<Record<string, unknown>>(`/api/learning/templates${query}`);
+    const coveredNumbers = Array.isArray(raw.covered_numbers)
+      ? raw.covered_numbers.map(String)
+      : [];
+    const countsByNumberRaw = (raw.template_counts_by_number ?? {}) as Record<string, unknown>;
+    const templateCountsByNumber: Record<string, number> = {};
+    Object.entries(countsByNumberRaw).forEach(([numberKey, countValue]) => {
+      templateCountsByNumber[numberKey] = Number(countValue ?? 0);
+    });
+
+    return {
+      profile_id: typeof raw.profile_id === "number" ? raw.profile_id : profileId ?? null,
+      total_templates: Number(raw.total_templates ?? 0),
+      covered_numbers: coveredNumbers,
+      covered_count: Number(raw.covered_count ?? coveredNumbers.length),
+      template_counts_by_number: templateCountsByNumber,
+      last_refreshed_at: raw.last_refreshed_at ? String(raw.last_refreshed_at) : null,
+      auto_learn_active: Boolean(raw.auto_learn_active ?? true),
+    };
   },
 
   // ---- Betting & Bankroll ----

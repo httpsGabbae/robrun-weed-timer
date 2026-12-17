@@ -20,7 +20,10 @@ import {
   BetRecord,
   RouletteSpinRecord,
 } from "../types/rouletteDomainTypes";
-import { rouletteApiClient } from "../services/rouletteIntelligenceApiClient";
+import {
+  buildAuthenticatedAssetUrl,
+  rouletteApiClient,
+} from "../services/rouletteIntelligenceApiClient";
 import { useLiveMonitoring } from "../context/LiveMonitoringContext";
 import {
   formatCurrencyAmount,
@@ -232,11 +235,11 @@ export const BettingAndBankrollTrackerPage: React.FC = () => {
         </div>
 
         <a
-          href={
+          href={buildAuthenticatedAssetUrl(
             activeSession
               ? `/api/exports/bets.csv?session_id=${activeSession.id}`
               : "/api/exports/bets.csv"
-          }
+          )}
           download
           className="inline-flex items-center gap-1.5 rounded border border-[#263040] bg-[#1A212C] px-3.5 py-1.5 text-xs font-medium text-[#E6ECF5] hover:bg-[#263040]"
         >

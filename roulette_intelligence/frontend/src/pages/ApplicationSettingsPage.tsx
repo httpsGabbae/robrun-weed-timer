@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from "react";
-import { Archive, Database, Download, HardDrive, ShieldCheck } from "lucide-react";
-import { BackupFileRecord } from "../types/rouletteDomainTypes";
-import { rouletteApiClient } from "../services/rouletteIntelligenceApiClient";
+import { Archive, Cloud, Database, Download, HardDrive, ShieldCheck } from "lucide-react";
+import { BackendHealthStatusResponse, BackupFileRecord } from "../types/rouletteDomainTypes";
+import {
+  buildAuthenticatedAssetUrl,
+  getConnectedBackendInfo,
+  rouletteApiClient,
+} from "../services/rouletteIntelligenceApiClient";
 import { useLiveMonitoring } from "../context/LiveMonitoringContext";
 import { formatTimestampCompact } from "../utils/rouletteNumberClassification";
 
@@ -9,9 +13,12 @@ export const ApplicationSettingsPage: React.FC = () => {
   const { captureConfig, updateCaptureConfig } = useLiveMonitoring();
 
   const [backups, setBackups] = useState<BackupFileRecord[]>([]);
+  const [healthStatus, setHealthStatus] = useState<BackendHealthStatusResponse | null>(null);
   const [isCreatingBackup, setIsCreatingBackup] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const backendInfo = getConnectedBackendInfo();
 
   const loadBackupList = () => {
     rouletteApiClient
@@ -22,7 +29,20 @@ export const ApplicationSettingsPage: React.FC = () => {
 
   useEffect(() => {
     loadBackupList();
+    rouletteApiClient
+      .getBackendHealth()
+      .then(setHealthStatus)
+      .catch(() => {});
   }, []);
+
+  const storageUsedMb =
+    typeof healthStatus?.storage_used_mb === "number" ? healthStatus.storage_used_mb : null;
+  const storageCapMb =
+    typeof healthStatus?.storage_cap_mb === "number" ? healthStatus.storage_cap_mb : null;
+  const storagePercent =
+    storageUsedMb !== null && storageCapMb !== null && storageCapMb > 0
+      ? Math.min(100, (storageUsedMb / storageCapMb) * 100)
+      : 0;
 
   const handleCreateDatabaseBackup = async () => {
     setIsCreatingBackup(true);
@@ -74,6 +94,62 @@ export const ApplicationSettingsPage: React.FC = () => {
           {statusMessage}
         </div>
       )}
+
+      {/* Cloud Connection & Storage Usage */}
+      <div className="rounded-lg border border-[#263040] bg-[#131820] p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Cloud className="h-4 w-4 text-[#16A34A]" />
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[#E6ECF5]">
+              Backend Connection & Screenshot Storage Guard
+            </h3>
+          </div>
+          <span className="rounded border border-[#263040] bg-[#0A0D12] px-2 py-0.5 text-[11px] font-medium text-[#E6ECF5]">
+            {backendInfo.label} ·{" "}
+            {healthStatus?.auth_enabled ? "Passcode Protected" : "Local Open Mode"}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="rounded border border-[#263040] bg-[#0A0D12] p-3 text-xs space-y-1">
+            <div className="text-[10px] uppercase tracking-wider text-[#8B98AB]">
+              Connected API Endpoint
+            </div>
+            <div className="break-all font-semibold tabular-nums-mono text-[#E6ECF5]">
+              {backendInfo.apiBaseUrl || "Relative /api (Local Vite Proxy -> 127.0.0.1:8765)"}
+            </div>
+          </div>
+
+          <div className="rounded border border-[#263040] bg-[#0A0D12] p-3 text-xs space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] uppercase tracking-wider text-[#8B98AB]">
+                Screenshot Volume Usage
+              </span>
+              <span className="font-semibold tabular-nums-mono text-[#E6ECF5]">
+                {storageUsedMb !== null && storageCapMb !== null
+                  ? `${storageUsedMb.toFixed(2)} MB / ${storageCapMb.toFixed(0)} MB`
+                  : "Unavailable"}
+              </span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded bg-[#1A212C]">
+              <div
+                className={`h-full transition-all ${
+                  storagePercent >= 85
+                    ? "bg-[#EF4444]"
+                    : storagePercent >= 65
+                    ? "bg-[#D97706]"
+                    : "bg-[#16A34A]"
+                }`}
+                style={{ width: `${storagePercent}%` }}
+              />
+            </div>
+            <p className="text-[10px] text-[#8B98AB]">
+              When usage reaches the cap, oldest unverified screenshots auto-prune while verified
+              learning templates are preserved.
+            </p>
+          </div>
+        </div>
+      </div>
 
       {/* Live Capture Defaults */}
       <div className="rounded-lg border border-[#263040] bg-[#131820] p-5 space-y-4">
@@ -163,7 +239,7 @@ export const ApplicationSettingsPage: React.FC = () => {
           ].map((item) => (
             <a
               key={item.label}
-              href={item.href}
+              href={buildAuthenticatedAssetUrl(item.href)}
               download
               className="flex flex-col justify-between rounded border border-[#263040] bg-[#0A0D12] p-3.5 hover:border-[#4B5563]"
             >
@@ -246,7 +322,9 @@ export const ApplicationSettingsPage: React.FC = () => {
                     </td>
                     <td className="px-3 py-2 text-right">
                       <a
-                        href={`/api/backups/download/${encodeURIComponent(backup.filename)}`}
+                        href={buildAuthenticatedAssetUrl(
+                          `/api/backups/download/${encodeURIComponent(backup.filename)}`
+                        )}
                         download
                         className="inline-flex items-center gap-1 rounded border border-[#263040] bg-[#1A212C] px-2.5 py-1 text-[11px] text-[#E6ECF5] hover:bg-[#263040]"
                       >
