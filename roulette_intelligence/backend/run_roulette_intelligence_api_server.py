@@ -567,6 +567,8 @@ async def _extract_frame_upload_payload(request: Request) -> dict[str, Any]:
             "frame_height": _parse_optional_int(form_data.get("frame_height")),
             "crop_bounds": _parse_optional_crop_bounds(form_data.get("crop_bounds")),
             "detection_mode": _parse_optional_detection_mode(form_data.get("detection_mode")),
+            "table_quad": _parse_optional_table_quad(form_data.get("table_quad")),
+            "zero_column_ratio": _parse_optional_float(form_data.get("zero_column_ratio")),
         }
 
     try:
@@ -599,6 +601,67 @@ async def _extract_frame_upload_payload(request: Request) -> dict[str, Any]:
         "frame_height": _parse_optional_int(json_body.get("frame_height")),
         "crop_bounds": _parse_optional_crop_bounds(json_body.get("crop_bounds")),
         "detection_mode": _parse_optional_detection_mode(json_body.get("detection_mode")),
+        "table_quad": _parse_optional_table_quad(json_body.get("table_quad")),
+        "zero_column_ratio": _parse_optional_float(json_body.get("zero_column_ratio")),
+    }
+
+
+def _parse_optional_float(raw_value: Any) -> float | None:
+    if raw_value is None or raw_value == "":
+        return None
+    try:
+        parsed = float(raw_value)
+        return parsed if parsed > 0.0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_optional_table_quad(raw_value: Any) -> list[list[float]] | None:
+    if raw_value is None or raw_value == "":
+        return None
+    parsed = raw_value
+    if isinstance(raw_value, str):
+        try:
+            parsed = json.loads(raw_value)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(parsed, list) or len(parsed) != 4:
+        return None
+    quad: list[list[float]] = []
+    for corner in parsed:
+        if not isinstance(corner, (list, tuple)) or len(corner) != 2:
+            return None
+        try:
+            quad.append([float(corner[0]), float(corner[1])])
+        except (TypeError, ValueError):
+            return None
+    return quad
+
+
+def _build_effective_profile_for_frame(
+    profile: GameProfile | None,
+    table_quad_override: list[list[float]] | None,
+    zero_column_ratio_override: float | None,
+) -> Any:
+    if table_quad_override is None and zero_column_ratio_override is None:
+        return profile
+    merged_settings = deepcopy((profile.recognition_settings if profile else None) or DEFAULT_ROBRUN_RECOGNITION_SETTINGS)
+    if table_quad_override is not None:
+        merged_settings["table_quad"] = table_quad_override
+    if zero_column_ratio_override is not None:
+        merged_settings["zero_column_ratio"] = zero_column_ratio_override
+    return {
+        "id": profile.id if profile else None,
+        "name": profile.name if profile else "Live Override Profile",
+        "game_identifier": profile.game_identifier if profile else "robrun_roulette",
+        "roulette_variant": profile.roulette_variant if profile else "european",
+        "screen_width": profile.screen_width if profile else 1280,
+        "screen_height": profile.screen_height if profile else 598,
+        "region_x": profile.region_x if profile else 0.44,
+        "region_y": profile.region_y if profile else 0.14,
+        "region_width": profile.region_width if profile else 0.12,
+        "region_height": profile.region_height if profile else 0.14,
+        "recognition_settings": merged_settings,
     }
 
 
@@ -1038,11 +1101,17 @@ async def process_recognition_frame(
         )
         previous_full_frames_by_scope[scope_key] = full_frame_bgr.copy()
 
+    effective_profile_for_vision = _build_effective_profile_for_frame(
+        profile,
+        payload["table_quad"],
+        payload["zero_column_ratio"],
+    )
+
     if cropped_bgr is not None:
         already_cropped = True if payload["already_cropped"] is None else payload["already_cropped"]
         recognition_result = recognize_result(
             cropped_bgr,
-            game_profile=profile,
+            game_profile=effective_profile_for_vision,
             already_cropped=already_cropped,
             source_frame_size=source_frame_size,
             crop_bounds=requested_crop_bounds,
@@ -1057,7 +1126,7 @@ async def process_recognition_frame(
         assert full_frame_bgr is not None
         recognition_result = recognize_result(
             full_frame_bgr,
-            game_profile=profile,
+            game_profile=effective_profile_for_vision,
             already_cropped=False,
             source_frame_size=source_frame_size,
             crop_bounds=requested_crop_bounds,
@@ -1166,6 +1235,12 @@ async def process_recognition_frame(
 
             if verification_status == "auto_verified":
                 detector.mark_result_recorded(confirmed_number=spin_record.winning_number)
+                if str(recognition_result.get("recognition_method", "")) == "dolly_marker_cv":
+                    _refine_profile_dolly_color_from_sample(
+                        database_session,
+                        profile_id=effective_profile_id,
+                        sample_record=learning_sample,
+                    )
 
             recorded_spin_response = _serialize_spin(
                 database_session,
@@ -1525,11 +1600,17 @@ async def test_recognition_crop(
     ):
         table_analysis = analyze_robrun_table_frame(full_frame_bgr, game_profile=profile)
 
+    effective_profile_for_vision = _build_effective_profile_for_frame(
+        profile,
+        payload["table_quad"],
+        payload["zero_column_ratio"],
+    )
+
     if cropped_bgr is not None:
         already_cropped = True if payload["already_cropped"] is None else payload["already_cropped"]
         recognition_result = recognize_result(
             cropped_bgr,
-            game_profile=profile,
+            game_profile=effective_profile_for_vision,
             already_cropped=already_cropped,
             source_frame_size=source_frame_size,
             crop_bounds=requested_crop_bounds,
@@ -1539,7 +1620,7 @@ async def test_recognition_crop(
         assert full_frame_bgr is not None
         recognition_result = recognize_result(
             full_frame_bgr,
-            game_profile=profile,
+            game_profile=effective_profile_for_vision,
             already_cropped=False,
             source_frame_size=source_frame_size,
             crop_bounds=requested_crop_bounds,

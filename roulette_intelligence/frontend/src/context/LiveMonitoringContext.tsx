@@ -241,6 +241,8 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
   const diffCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previousDiffPixelsRef = useRef<Uint8ClampedArray | null>(null);
   const stabilizationFramesRemainingRef = useRef<number>(0);
+  const lastFrameSentAtRef = useRef<number>(0);
+  const isEnsuringSessionRef = useRef<boolean>(false);
   const latestDetectorStateRef = useRef<string>("IDLE");
   const lastAutoMatchKeyRef = useRef<string | null>(null);
   const isFrameInFlightRef = useRef<boolean>(false);
@@ -889,7 +891,12 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         setLastActionableRecognition(response);
       }
 
-      if (response.requires_confirmation && response.detected_number) {
+      const shouldQueueForVerification =
+        Boolean(response.detected_number) &&
+        (response.requires_confirmation ||
+          (response.spin_recorded && Boolean(response.learning_sample_id)));
+
+      if (shouldQueueForVerification && response.detected_number) {
         const confirmationId = `${response.recognition_log_id ?? Date.now()}-${response.detected_number}`;
         setPendingConfirmations((previous) => {
           if (previous.some((item) => item.id === confirmationId)) return previous;
@@ -939,6 +946,43 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     [appendEventLog, triggerGlobalDataRefresh]
   );
 
+  const ensureActiveSessionForLiveCapture = useCallback(async (): Promise<RouletteSessionRecord | null> => {
+    if (activeSessionRef.current) return activeSessionRef.current;
+    const profile = activeProfileRef.current;
+    if (!profile || isEnsuringSessionRef.current) return null;
+
+    isEnsuringSessionRef.current = true;
+    try {
+      const timestampLabel = new Date().toLocaleString([], {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      const created = await rouletteApiClient.createSession({
+        name: `Live ROB RUN Session (${timestampLabel})`,
+        game_profile_id: profile.id,
+        starting_bankroll: 0,
+        currency: "USD",
+      });
+      setSessions((previous) => [created, ...previous.filter((item) => item.id !== created.id)]);
+      setActiveSessionIdState(created.id);
+      activeSessionRef.current = created;
+      appendEventLog(
+        "success",
+        "session_auto_created",
+        `Auto-started session "${created.name}" so live spins record immediately.`
+      );
+      return created;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Could not auto-start a live session.";
+      appendEventLog("warning", "session_auto_create_failed", msg);
+      return null;
+    } finally {
+      isEnsuringSessionRef.current = false;
+    }
+  }, [appendEventLog]);
+
   // Periodic screen frame extraction loop when monitoring is active (strict crop-only low-bandwidth gating)
   useEffect(() => {
     if (!mediaStream) return;
@@ -948,18 +992,25 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     const timerId = window.setInterval(async () => {
       if (isFrameInFlightRef.current) return;
       const profile = activeProfileRef.current;
-      const session = activeSessionRef.current;
-      if (!profile || !session) return;
+      if (!profile) return;
+      let session = activeSessionRef.current;
+      if (!session) {
+        session = await ensureActiveSessionForLiveCapture();
+        if (!session) return;
+      }
 
       const captured = captureCurrentCroppedAndFullFrames({ allowFullFrame: false });
       if (!captured) return;
 
-      const frameChanged =
-        captured.detectionMode === "dolly_marker"
-          ? captured.diffScore >= Math.min(captureConfigRef.current.frameDiffThreshold, 1.2) ||
-            captured.significantChangedPixels >= 4
-          : captured.diffScore >= captureConfigRef.current.frameDiffThreshold;
-      if (frameChanged) {
+      const nowMs = Date.now();
+      const msSinceLastSend = nowMs - lastFrameSentAtRef.current;
+      const isDollyCapture = captured.detectionMode === "dolly_marker";
+      const frameChanged = isDollyCapture
+        ? captured.diffScore >= 0.35 || captured.significantChangedPixels >= 1
+        : captured.diffScore >= captureConfigRef.current.frameDiffThreshold;
+      const periodicDollyScanDue = isDollyCapture && msSinceLastSend >= 1500;
+
+      if (frameChanged || periodicDollyScanDue) {
         stabilizationFramesRemainingRef.current = Math.max(
           2,
           captureConfigRef.current.stabilityFrames
@@ -968,8 +1019,7 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         const detectorState = latestDetectorStateRef.current;
         const needsStabilizationFollowup =
           stabilizationFramesRemainingRef.current > 0 &&
-          detectorState !== "RESULT_RECORDED" &&
-          detectorState !== "IDLE";
+          detectorState !== "RESULT_RECORDED";
         if (!needsStabilizationFollowup) {
           setSkippedUnchangedFrameCount((count) => count + 1);
           return;
@@ -978,6 +1028,7 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       }
 
       isFrameInFlightRef.current = true;
+      lastFrameSentAtRef.current = nowMs;
       try {
         setSentFrameCount((count) => count + 1);
         const response = await rouletteApiClient.processRecognitionFrame({
@@ -990,6 +1041,8 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
           screen_height: captured.videoHeight,
           crop_bounds: captured.cropBounds,
           detection_mode: captured.detectionMode,
+          table_quad: isDollyCapture ? draftTableQuadRef.current : null,
+          zero_column_ratio: isDollyCapture ? draftZeroColumnRatioRef.current : null,
         });
         setBackendReachable(true);
         setBackendErrorMessage(null);
@@ -1011,6 +1064,7 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     mediaStream,
     captureConfig.fps,
     captureCurrentCroppedAndFullFrames,
+    ensureActiveSessionForLiveCapture,
     handleRecognitionResponse,
     appendEventLog,
   ]);
@@ -1073,12 +1127,14 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
 
       mediaStreamRef.current = stream;
       previousDiffPixelsRef.current = null;
-      stabilizationFramesRemainingRef.current = 0;
+      stabilizationFramesRemainingRef.current = Math.max(3, captureConfigRef.current.stabilityFrames);
+      lastFrameSentAtRef.current = 0;
       lastAutoMatchKeyRef.current = null;
       setAutoRecalledLayoutNotice(null);
       setMediaStream(stream);
       setSkippedUnchangedFrameCount(0);
       setSentFrameCount(0);
+      void ensureActiveSessionForLiveCapture();
 
       if (
         hiddenVideoRef.current.videoWidth > 0 &&
@@ -1111,7 +1167,7 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       setScreenShareError(friendlyMessage);
       appendEventLog("warning", "monitoring_denied", friendlyMessage);
     }
-  }, [appendEventLog, stopScreenMonitoring, tryAutoRecallScreenLayout]);
+  }, [appendEventLog, ensureActiveSessionForLiveCapture, stopScreenMonitoring, tryAutoRecallScreenLayout]);
 
   const testRecognitionOnCurrentCrop = useCallback(async () => {
     const profile = activeProfileRef.current;
@@ -1126,6 +1182,7 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     }
 
     try {
+      const isDollyCapture = captured.detectionMode === "dolly_marker";
       const response = await rouletteApiClient.testRecognitionCrop({
         cropped_frame_base64: captured.croppedBase64,
         full_frame_base64: captured.fullBase64,
@@ -1134,6 +1191,8 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         screen_height: captured.videoHeight,
         crop_bounds: captured.cropBounds,
         detection_mode: captured.detectionMode,
+        table_quad: isDollyCapture ? draftTableQuadRef.current : null,
+        zero_column_ratio: isDollyCapture ? draftZeroColumnRatioRef.current : null,
       });
       setLatestRecognition(response);
       if (response.detected_number) {
@@ -1158,10 +1217,17 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
 
   const forceCaptureSpin = useCallback(async () => {
     const profile = activeProfileRef.current;
-    const session = activeSessionRef.current;
-    if (!profile || !session) {
-      appendEventLog("warning", "force_capture", "Active profile and session required.");
+    let session = activeSessionRef.current;
+    if (!profile) {
+      appendEventLog("warning", "force_capture", "Active game profile required.");
       return null;
+    }
+    if (!session) {
+      session = await ensureActiveSessionForLiveCapture();
+      if (!session) {
+        appendEventLog("warning", "force_capture", "Active session required.");
+        return null;
+      }
     }
     const captured = captureCurrentCroppedAndFullFrames({ allowFullFrame: true });
     if (!captured) {
@@ -1170,6 +1236,7 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
     }
 
     try {
+      const isDollyCapture = captured.detectionMode === "dolly_marker";
       const response = await rouletteApiClient.processRecognitionFrame({
         cropped_frame_base64: captured.croppedBase64,
         full_frame_base64: captured.fullBase64,
@@ -1180,6 +1247,8 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         screen_height: captured.videoHeight,
         crop_bounds: captured.cropBounds,
         detection_mode: captured.detectionMode,
+        table_quad: isDollyCapture ? draftTableQuadRef.current : null,
+        zero_column_ratio: isDollyCapture ? draftZeroColumnRatioRef.current : null,
       });
       handleRecognitionResponse(response);
       appendEventLog(

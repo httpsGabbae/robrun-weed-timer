@@ -723,6 +723,8 @@ export const rouletteApiClient = {
     screen_height?: number;
     crop_bounds?: NormalizedRegionBox | null;
     detection_mode?: DetectionModeType;
+    table_quad?: [number, number][] | null;
+    zero_column_ratio?: number | null;
   }): Promise<RecognitionProcessFrameResponse> {
     const raw = await requestJson<Record<string, unknown>>("/api/recognition/process-frame", {
       method: "POST",
@@ -738,6 +740,8 @@ export const rouletteApiClient = {
         frame_height: payload.screen_height ?? null,
         crop_bounds: payload.crop_bounds ?? null,
         detection_mode: payload.detection_mode ?? null,
+        table_quad: payload.table_quad ?? null,
+        zero_column_ratio: payload.zero_column_ratio ?? null,
       }),
     });
     return normalizeRecognitionFrameResponse(raw);
@@ -751,6 +755,8 @@ export const rouletteApiClient = {
     screen_height?: number;
     crop_bounds?: NormalizedRegionBox | null;
     detection_mode?: DetectionModeType;
+    table_quad?: [number, number][] | null;
+    zero_column_ratio?: number | null;
   }): Promise<RecognitionProcessFrameResponse> {
     const raw = await requestJson<Record<string, unknown>>("/api/recognition/test-crop", {
       method: "POST",
@@ -764,6 +770,8 @@ export const rouletteApiClient = {
         frame_height: payload.screen_height ?? null,
         crop_bounds: payload.crop_bounds ?? null,
         detection_mode: payload.detection_mode ?? null,
+        table_quad: payload.table_quad ?? null,
+        zero_column_ratio: payload.zero_column_ratio ?? null,
       }),
     });
     return normalizeRecognitionFrameResponse(raw);
