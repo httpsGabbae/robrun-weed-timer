@@ -81,7 +81,11 @@ DEFAULT_MAX_TEMPLATES_PER_NUMBER = 5
 
 
 def get_data_directory() -> Path:
-    configured_path = os.environ.get("ROULETTE_DATA_DIR") or os.environ.get("DATA_DIR")
+    configured_path = (
+        os.environ.get("ROULETTE_DATA_DIR")
+        or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
+        or os.environ.get("DATA_DIR")
+    )
     if configured_path:
         return Path(configured_path).resolve()
     return PROJECT_ROOT_DIRECTORY / "data"
@@ -101,12 +105,57 @@ def get_backups_directory() -> Path:
     return get_data_directory() / "backups"
 
 
+def normalize_database_url(raw_url: str) -> str:
+    cleaned = raw_url.strip()
+    if cleaned.startswith("postgres://"):
+        return "postgresql+psycopg://" + cleaned[len("postgres://") :]
+    if cleaned.startswith("postgresql://"):
+        return "postgresql+psycopg://" + cleaned[len("postgresql://") :]
+    return cleaned
+
+
 def get_database_url() -> str:
-    configured_url = os.environ.get("ROULETTE_DATABASE_URL")
+    configured_url = os.environ.get("ROULETTE_DATABASE_URL") or os.environ.get("DATABASE_URL")
     if configured_url:
-        return configured_url
+        return normalize_database_url(configured_url)
     sqlite_path = get_data_directory() / "roulette_intelligence.sqlite3"
     return f"sqlite:///{sqlite_path.as_posix()}"
+
+
+def get_storage_persistence_status() -> dict[str, Any]:
+    effective_url = get_database_url()
+    if not effective_url.startswith("sqlite"):
+        return {
+            "storage_persistent": True,
+            "storage_mode": "external_database",
+            "storage_warning": None,
+        }
+    is_railway = bool(
+        os.environ.get("RAILWAY_ENVIRONMENT")
+        or os.environ.get("RAILWAY_PROJECT_ID")
+        or os.environ.get("RAILWAY_SERVICE_ID")
+    )
+    if is_railway:
+        volume_mount = (os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or "").strip()
+        if volume_mount:
+            return {
+                "storage_persistent": True,
+                "storage_mode": "railway_volume_sqlite",
+                "storage_warning": None,
+            }
+        return {
+            "storage_persistent": False,
+            "storage_mode": "railway_ephemeral_sqlite",
+            "storage_warning": (
+                "Railway ephemeral storage active: spins will reset on redeploy until you attach a "
+                "Railway Volume at /data or set ROULETTE_DATABASE_URL to a free Neon/Supabase Postgres DB."
+            ),
+        }
+    return {
+        "storage_persistent": True,
+        "storage_mode": "local_sqlite",
+        "storage_warning": None,
+    }
 
 
 def get_sqlite_file_path_from_url(database_url: str | None = None) -> Path | None:

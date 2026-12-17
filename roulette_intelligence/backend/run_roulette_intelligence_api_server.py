@@ -40,6 +40,7 @@ from configure_app_paths_and_settings import (
     get_database_url,
     get_max_screenshot_storage_mb,
     get_screenshots_directory,
+    get_storage_persistence_status,
     is_passcode_auth_enabled,
 )
 from define_api_request_and_response_schemas import (
@@ -936,6 +937,7 @@ def _collect_samples_for_evaluation(database_session: Session) -> list[dict[str,
 @app.get("/api/health")
 def get_health_status(database_session: Session = Depends(get_database_session)) -> dict[str, Any]:
     active_session = _resolve_active_session(database_session)
+    persistence_status = get_storage_persistence_status()
     return {
         "status": "ok",
         "database": "connected",
@@ -943,6 +945,9 @@ def get_health_status(database_session: Session = Depends(get_database_session))
         "auth_enabled": is_passcode_auth_enabled(),
         "storage_used_mb": calculate_screenshots_storage_used_mb(),
         "storage_cap_mb": get_max_screenshot_storage_mb(),
+        "storage_persistent": persistence_status["storage_persistent"],
+        "storage_mode": persistence_status["storage_mode"],
+        "storage_warning": persistence_status["storage_warning"],
         "websocket_connections": live_event_hub.connection_count,
         "active_session_id": active_session.id if active_session else None,
     }

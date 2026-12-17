@@ -1,6 +1,7 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   BrainCircuit,
   FolderClock,
@@ -18,7 +19,10 @@ import {
 } from "lucide-react";
 import { NavigationPageId } from "../types/rouletteDomainTypes";
 import { useLiveMonitoring } from "../context/LiveMonitoringContext";
-import { getConnectedBackendInfo } from "../services/rouletteIntelligenceApiClient";
+import {
+  getConnectedBackendInfo,
+  rouletteApiClient,
+} from "../services/rouletteIntelligenceApiClient";
 
 interface SidebarNavigationLayoutProps {
   activePage: NavigationPageId;
@@ -69,6 +73,28 @@ export const SidebarNavigationLayout: React.FC<SidebarNavigationLayoutProps> = (
   } = useLiveMonitoring();
 
   const backendInfo = getConnectedBackendInfo();
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    rouletteApiClient
+      .getBackendHealth()
+      .then((health) => {
+        if (cancelled) return;
+        if (health.storage_persistent === false) {
+          setStorageWarning(
+            health.storage_warning ??
+              "Ephemeral cloud disk detected — attach a Railway Volume at /data or set ROULETTE_DATABASE_URL so spins survive redeploys."
+          );
+        } else {
+          setStorageWarning(null);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [backendReachable]);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#0A0D12] text-[#E6ECF5]">
@@ -284,6 +310,13 @@ export const SidebarNavigationLayout: React.FC<SidebarNavigationLayoutProps> = (
                 .
               </>
             )}
+          </div>
+        )}
+
+        {backendReachable && storageWarning && (
+          <div className="flex items-center gap-2 border-b border-[#D97706]/50 bg-[#D97706]/15 px-5 py-2 text-xs text-[#F5C542]">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-[#D97706]" />
+            <span>{storageWarning}</span>
           </div>
         )}
 

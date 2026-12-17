@@ -509,6 +509,9 @@ export interface BackendHealthStatusResponse {
   auth_enabled?: boolean;
   storage_used_mb?: number;
   storage_cap_mb?: number;
+  storage_persistent?: boolean;
+  storage_mode?: string;
+  storage_warning?: string | null;
 }
 
 export interface TemplateBankSummary {
