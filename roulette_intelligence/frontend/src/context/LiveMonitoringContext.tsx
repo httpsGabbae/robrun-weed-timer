@@ -944,6 +944,8 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
         response.recognition_log_id
       ) {
         setLastActionableRecognition(response);
+      } else if (response.validation_status === "wheel_or_camera_away") {
+        setLastActionableRecognition(null);
       }
 
       const shouldQueueForVerification =
@@ -1187,6 +1189,8 @@ export const LiveMonitoringProvider: React.FC<{ children: React.ReactNode }> = (
       lastAutoMatchKeyRef.current = null;
       setAutoRecalledLayoutNotice(null);
       setMediaStream(stream);
+      setLatestRecognition(null);
+      setLastActionableRecognition(null);
       setSkippedUnchangedFrameCount(0);
       setSentFrameCount(0);
       void ensureActiveSessionForLiveCapture();

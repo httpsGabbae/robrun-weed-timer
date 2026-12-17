@@ -28,7 +28,7 @@ DEFAULT_ZERO_COLUMN_RATIO: float = 1.0
 DEFAULT_DOLLY_COLOR_PROFILE: dict[str, int] = {
     "h_min": 11,
     "h_max": 26,
-    "s_min": 150,
+    "s_min": 162,
     "v_min": 80,
     "r_minus_g_min": 20,
     "g_minus_b_min": 26,

@@ -37,7 +37,7 @@ DEFAULT_ZERO_COLUMN_RATIO: float = 1.0
 DEFAULT_DOLLY_COLOR_PROFILE: dict[str, int] = {
     "h_min": 11,
     "h_max": 26,
-    "s_min": 150,
+    "s_min": 162,
     "v_min": 80,
     "r_minus_g_min": 20,
     "g_minus_b_min": 26,
@@ -112,7 +112,7 @@ def resolve_effective_dolly_color_profile(
         if learned_color_profile.get("h_max") is not None:
             merged["h_max"] = min(29, max(merged["h_max"], int(round(float(learned_color_profile["h_max"])))))
         if learned_color_profile.get("s_min") is not None:
-            merged["s_min"] = max(125, min(merged["s_min"], int(round(float(learned_color_profile["s_min"])))))
+            merged["s_min"] = max(155, min(merged["s_min"], int(round(float(learned_color_profile["s_min"])))))
         if learned_color_profile.get("v_min") is not None:
             merged["v_min"] = max(65, min(merged["v_min"], int(round(float(learned_color_profile["v_min"])))))
         if learned_color_profile.get("r_minus_g_min") is not None:
@@ -167,7 +167,7 @@ def learn_dolly_color_profile_from_cell_crop(cell_crop_bgr: np.ndarray) -> dict[
 
     learned_h_min = max(9, min(14, int(round(float(np.percentile(gold_hues, 10)) - 2.0))))
     learned_h_max = max(23, min(29, int(round(float(np.percentile(gold_hues, 90)) + 2.0))))
-    learned_s_min = max(125, min(165, int(round(float(np.percentile(gold_saturations, 15)) - 10.0))))
+    learned_s_min = max(155, min(175, int(round(float(np.percentile(gold_saturations, 15)) - 8.0))))
     learned_v_min = max(65, min(100, int(round(float(np.percentile(gold_values, 15)) - 10.0))))
     learned_rg_min = max(15, min(28, int(round(float(np.percentile(gold_r_minus_g, 15)) - 5.0))))
     learned_gb_min = max(20, min(35, int(round(float(np.percentile(gold_g_minus_b, 15)) - 5.0))))
@@ -237,7 +237,8 @@ def _map_canonical_point_to_number(
     canonical_width: int,
     canonical_height: int,
 ) -> tuple[str | None, int | None, int | None]:
-    if base_y < (CANONICAL_HEADSPACE_TOP - 18) or base_y > canonical_height:
+    # Require the dolly's base (80% down its body) to sit inside the felt grid, never on the top wooden rail.
+    if base_y < (CANONICAL_HEADSPACE_TOP + 4) or base_y > canonical_height:
         return None, None, None
 
     if 0.0 <= base_x < float(pad_left):
@@ -551,8 +552,19 @@ def detect_dolly_marker_on_table(
             continue
 
         blob_slice_mask = label_matrix[box_y : box_y + box_height, box_x : box_x + box_width] == label_index
-        blob_values = value_channel[box_y : box_y + box_height, box_x : box_x + box_width][blob_slice_mask]
-        blob_saturations = saturation_channel[box_y : box_y + box_height, box_x : box_x + box_width][blob_slice_mask]
+        patch_saturations = saturation_channel[box_y : box_y + box_height, box_x : box_x + box_width]
+        patch_values = value_channel[box_y : box_y + box_height, box_x : box_x + box_width]
+        blob_values = patch_values[blob_slice_mask]
+        blob_saturations = patch_saturations[blob_slice_mask]
+
+        # Reject flat yellow/gold 50k betting chips (lower gold saturation + white dashed rim/text)
+        # while keeping solid metallic gold dollies (median saturation ~205-215, zero white rim).
+        median_saturation = float(np.median(blob_saturations)) if blob_saturations.size > 0 else 0.0
+        white_rim_ratio = float(np.mean((patch_saturations < 80) & (patch_values > 160)))
+        if median_saturation < 178.0:
+            continue
+        if white_rim_ratio >= 0.015 and median_saturation < 195.0:
+            continue
 
         if 1.15 <= aspect_ratio <= 3.2:
             aspect_multiplier = 1.40
@@ -564,10 +576,9 @@ def detect_dolly_marker_on_table(
         metallic_multiplier = 1.0
         if blob_values.size > 0:
             value_contrast = float(np.percentile(blob_values, 90) - np.percentile(blob_values, 20))
-            median_saturation = float(np.median(blob_saturations))
             if value_contrast >= 25.0:
                 metallic_multiplier += 0.08
-            if median_saturation >= 165.0:
+            if median_saturation >= 185.0:
                 metallic_multiplier += 0.07
 
         candidate_score = float(pixel_area) * aspect_multiplier * metallic_multiplier
